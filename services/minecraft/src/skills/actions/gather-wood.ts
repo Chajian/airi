@@ -1,4 +1,5 @@
 import type { Mineflayer } from '../../libs/mineflayer'
+import type { Block } from 'prismarine-block'
 
 import { sleep } from '@moeru/std'
 
@@ -9,6 +10,43 @@ import { getNearestBlocks } from '../world'
 import { pickupNearbyItems } from './world-interactions'
 
 const logger = useLogger()
+const LOG_BLOCK_NAMES = ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log']
+
+function getTreeBaseCandidates(mineflayer: Mineflayer, maxDistance: number): Block[] {
+  const logs = getNearestBlocks(mineflayer, LOG_BLOCK_NAMES, maxDistance, 256)
+  const baseByColumn = new Map<string, Block>()
+
+  for (const log of logs) {
+    const key = `${log.position.x},${log.position.z}`
+    const current = baseByColumn.get(key)
+    if (!current || log.position.y < current.position.y)
+      baseByColumn.set(key, log)
+  }
+
+  return [...baseByColumn.values()].sort((a, b) => {
+    const aHorizontal = Math.hypot(
+      a.position.x - mineflayer.bot.entity.position.x,
+      a.position.z - mineflayer.bot.entity.position.z,
+    )
+    const bHorizontal = Math.hypot(
+      b.position.x - mineflayer.bot.entity.position.x,
+      b.position.z - mineflayer.bot.entity.position.z,
+    )
+    if (aHorizontal !== bHorizontal)
+      return aHorizontal - bHorizontal
+    return a.position.y - b.position.y
+  })
+}
+
+function sortLogsBottomUp(logs: Block[]): Block[] {
+  return [...logs].sort((a, b) => {
+    if (a.position.y !== b.position.y)
+      return a.position.y - b.position.y
+    if (a.position.x !== b.position.x)
+      return a.position.x - b.position.x
+    return a.position.z - b.position.z
+  })
+}
 
 /**
  * Gather wood blocks nearby to collect logs.
@@ -31,13 +69,14 @@ export async function gatherWood(
     logger.log(`I currently have ${logsCount} logs.`)
 
     while (logsCount < num) {
+      logsCount = getLogsCount(mineflayer)
+      if (logsCount >= num)
+        break
+
       // Gather 1 extra log to account for any failures
       logger.log(`Looking for wood blocks nearby...`, logsCount, num)
 
-      const woodBlock = mineflayer.bot.findBlock({
-        matching: block => block.name.includes('log'),
-        maxDistance,
-      })
+      const woodBlock = getTreeBaseCandidates(mineflayer, maxDistance)[0] ?? null
 
       if (!woodBlock) {
         logger.log('No wood blocks found nearby.')
@@ -58,7 +97,7 @@ export async function gatherWood(
         continue // Try finding another wood block
       }
 
-      const aTree = await getNearestBlocks(mineflayer, woodBlock.name, 4, 4)
+      const aTree = sortLogsBottomUp(await getNearestBlocks(mineflayer, woodBlock.name, 4, 16))
       if (aTree.length === 0) {
         logger.log('No wood blocks found nearby.')
         await moveAway(mineflayer, 15)

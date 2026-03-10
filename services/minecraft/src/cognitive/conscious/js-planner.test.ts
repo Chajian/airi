@@ -3,7 +3,7 @@ import type { Action } from '../../libs/mineflayer/action'
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 
-import { JavaScriptPlanner } from './js-planner'
+import { extractJavaScriptCandidate, JavaScriptPlanner } from './js-planner'
 
 function createAction(name: string, schema: Action['schema']): Action {
   return {
@@ -140,6 +140,32 @@ describe('javaScriptPlanner', () => {
     const planned = await planner.evaluate(`await use("chat", { message: "via-use" })`, actions, globals, executeAction)
 
     expect(planned.actions.map(a => a.action)).toEqual([{ tool: 'chat', params: { message: 'via-use' } }])
+  })
+
+  it('supports positional args with a trailing options object', async () => {
+    const planner = new JavaScriptPlanner()
+    const executeAction = vi.fn(async action => `ok:${action.tool}`)
+    const compatActions: Action[] = [
+      createAction('chat', z.object({ message: z.string(), feedback: z.boolean().optional() })),
+      createAction('goToPlayer', z.object({
+        player_name: z.string(),
+        closeness: z.number().min(0),
+      })),
+    ]
+    await planner.evaluate(`
+      await chat("hello", { feedback: true })
+      await goToPlayer("Alex", { closeness: 2 })
+    `, compatActions, globals, executeAction)
+
+    expect(executeAction).toHaveBeenCalledTimes(2)
+    expect(executeAction).toHaveBeenNthCalledWith(1, {
+      tool: 'chat',
+      params: { message: 'hello', feedback: true },
+    })
+    expect(executeAction).toHaveBeenNthCalledWith(2, {
+      tool: 'goToPlayer',
+      params: { player_name: 'Alex', closeness: 2 },
+    })
   })
 
   it('persists script variables across turns with mem', async () => {
@@ -290,6 +316,10 @@ describe('javaScriptPlanner', () => {
     expect(names).toContain('actionQueue')
     expect(names).toContain('noActionBudget')
     expect(names).toContain('errorBurstGuard')
+    expect(names).toContain('optimizer')
+    expect(names).toContain('strategy')
+    expect(names).toContain('base')
+    expect(names).toContain('survival')
     expect(names).toContain('setNoActionBudget')
     expect(names).toContain('getNoActionBudget')
     expect(names).toContain('forget_conversation')
@@ -379,5 +409,41 @@ describe('javaScriptPlanner', () => {
     const planner = new JavaScriptPlanner()
     expect(planner.canEvaluateAsExpression('2 + 3')).toBe(true)
     expect(planner.canEvaluateAsExpression('const a = 1; a + 1')).toBe(false)
+  })
+
+  it('extracts fenced code from prose-heavy model output', () => {
+    const script = extractJavaScriptCandidate(`
+I will recover safely.
+
+\`\`\`javascript
+await giveUp({ reason: "parser recovery" })
+await chat({ message: "standing by", feedback: false })
+\`\`\`
+
+This will clear the current error state.
+`)
+
+    expect(script).toContain('await giveUp({ reason: "parser recovery" })')
+    expect(script).toContain('await chat({ message: "standing by", feedback: false })')
+    expect(script).not.toContain('I will recover safely.')
+    expect(script).not.toContain('This will clear the current error state.')
+  })
+
+  it('evaluates fenced code even when the model adds surrounding prose', async () => {
+    const planner = new JavaScriptPlanner()
+    const executeAction = vi.fn(async action => `ok:${action.tool}`)
+
+    const planned = await planner.evaluate(`
+I found the required recovery action.
+
+\`\`\`js
+await chat({ message: "fenced-code-ok" })
+\`\`\`
+
+No additional action is needed.
+`, actions, globals, executeAction)
+
+    expect(planned.actions).toHaveLength(1)
+    expect(planned.actions[0]?.action).toEqual({ tool: 'chat', params: { message: 'fenced-code-ok' } })
   })
 })

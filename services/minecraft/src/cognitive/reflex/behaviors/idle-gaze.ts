@@ -17,6 +17,9 @@ const ATTENTION_MAX_AGE_MS = 2_000
 const LOOK_DEADZONE_RAD = 0.07
 // Avoid rapid oscillation when switching between nearby candidates.
 const RETARGET_DEBOUNCE_MS = 650
+// Avoid ambient staring immediately after mission activity because deterministic task gaps
+// are still part of active work from the player's point of view.
+const RECENT_TASK_ACTIVITY_BLOCK_MS = 20_000
 
 const smoothingByBot = new WeakMap<object, { lastTargetId: number | null, lastLookAtAt: number }>()
 
@@ -75,6 +78,13 @@ function findGazeTarget(
   const selfPos = bot.entity?.position
   if (!selfPos)
     return null
+
+  if (
+    ctx.autonomy.lastTaskActivityAt !== null
+    && ctx.now - ctx.autonomy.lastTaskActivityAt <= RECENT_TASK_ACTIVITY_BLOCK_MS
+  ) {
+    return null
+  }
 
   // 1. Recent attention signal takes priority
   if (

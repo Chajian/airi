@@ -50,14 +50,32 @@ function applyReplacements(code: string, replacements: TextReplacement[]): strin
   return output
 }
 
+function isLikelyCodeLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed)
+    return false
+
+  return /^(await\b|const\b|let\b|var\b|if\b|for\b|while\b|switch\b|return\b|try\b|throw\b|enterContext\(|exitContext\(|log\(|use\(|[A-Za-z_$][\w$]*\s*\(|[A-Za-z_$][\w$]*\s*=|[{[(])/u.test(trimmed)
+}
+
+function salvageLikelyJavaScriptBlock(code: string): string {
+  const lines = code.split(/\r?\n/u)
+  const firstCodeLineIndex = lines.findIndex(isLikelyCodeLine)
+  if (firstCodeLineIndex <= 0)
+    return code
+
+  return lines.slice(firstCodeLineIndex).join('\n')
+}
+
 export function normalizeReplScript(code: string): string {
-  const sourceFile = ts.createSourceFile('repl.ts', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const salvagedCode = salvageLikelyJavaScriptBlock(code)
+  const sourceFile = ts.createSourceFile('repl.ts', salvagedCode, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const diagnostics = (sourceFile as ts.SourceFile & {
     parseDiagnostics?: readonly ts.DiagnosticWithLocation[]
   }).parseDiagnostics
 
   if (diagnostics && diagnostics.length > 0)
-    return code
+    return salvagedCode
 
   const replacements: TextReplacement[] = []
 
@@ -87,5 +105,5 @@ export function normalizeReplScript(code: string): string {
     }
   }
 
-  return applyReplacements(code, replacements)
+  return applyReplacements(salvagedCode, replacements)
 }

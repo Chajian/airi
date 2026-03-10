@@ -187,6 +187,11 @@ export interface ReplExecutionResultEvent {
   timestamp: number
 }
 
+export interface RuntimeSnapshotEvent {
+  snapshot: Record<string, unknown>
+  timestamp: number
+}
+
 // ============================================================
 // Server Events Extension
 // ============================================================
@@ -207,6 +212,7 @@ export type ServerEvent
     | { type: 'debug:tool_result', payload: ToolExecutionResultEvent }
     | { type: 'debug:repl_state', payload: ReplStateEvent }
     | { type: 'debug:repl_result', payload: ReplExecutionResultEvent }
+    | { type: 'debug:runtime_snapshot', payload: RuntimeSnapshotEvent }
     | { type: 'brain_state', payload: BrainStateEvent }
     | { type: 'conversation_update', payload: ConversationUpdateEvent }
 
@@ -267,6 +273,10 @@ export interface RequestConversationCommand {
   type: 'request_conversation'
 }
 
+export interface RequestRuntimeSnapshotCommand {
+  type: 'request_runtime_snapshot'
+}
+
 export interface ExecuteReplCommand {
   type: 'execute_repl'
   payload: {
@@ -284,6 +294,7 @@ export type ClientCommand
     | RequestToolsCommand
     | RequestReplStateCommand
     | ExecuteReplCommand
+    | RequestRuntimeSnapshotCommand
     | RequestConversationCommand
 
 // ============================================================

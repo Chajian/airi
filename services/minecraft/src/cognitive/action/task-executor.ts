@@ -12,6 +12,20 @@ interface TaskExecutorConfig {
   logger: Logger
 }
 
+function getExplicitActionFailure(result: unknown): { reason?: string, message?: string } | null {
+  if (!result || typeof result !== 'object')
+    return null
+
+  const candidate = result as { ok?: unknown, reason?: unknown, message?: unknown }
+  if (candidate.ok !== false)
+    return null
+
+  return {
+    reason: typeof candidate.reason === 'string' ? candidate.reason : undefined,
+    message: typeof candidate.message === 'string' ? candidate.message : undefined,
+  }
+}
+
 export class TaskExecutor extends EventEmitter {
   private logger: Logger
   private initialized = false
@@ -74,6 +88,14 @@ export class TaskExecutor extends EventEmitter {
         params: action.params,
       }
       const result = await this.actionRegistry.performAction(step)
+      const explicitFailure = getExplicitActionFailure(result)
+      if (explicitFailure) {
+        const detail = explicitFailure.message ?? explicitFailure.reason ?? 'Action reported ok=false'
+        const reasonSuffix = explicitFailure.reason ? ` [reason=${explicitFailure.reason}]` : ''
+        if (explicitFailure.reason === 'interrupted')
+          throw new ActionError('INTERRUPTED', `${detail}${reasonSuffix}`)
+        throw new Error(`${detail}${reasonSuffix}`)
+      }
 
       this.emit('action:completed', { action, result })
       return result
@@ -83,7 +105,12 @@ export class TaskExecutor extends EventEmitter {
 
       // Interrupts are special - no feedback needed
       if (error instanceof ActionError && error.code === 'INTERRUPTED') {
-        return
+        this.emit('action:cancelled', { action, error })
+        return {
+          ok: false,
+          reason: 'interrupted',
+          message: error.message,
+        }
       }
 
       this.emit('action:failed', { action, error })

@@ -8,6 +8,7 @@ import pathfinderModel from 'mineflayer-pathfinder'
 
 import { ReflexContext } from './context'
 import { selectMode } from './modes'
+import { suppressNextPathStop } from '../../skills/patched-goto'
 
 export class ReflexRuntime {
   private readonly followMovementsByBot = new WeakMap<object, InstanceType<typeof pathfinderModel.Movements>>()
@@ -36,11 +37,12 @@ export class ReflexRuntime {
     return this.mode
   }
 
-  public setAutoFollowTarget(playerName: string, followDistance = 2): void {
+  public setAutoFollowTarget(playerName: string, followDistance = 2, leaseMs = 45_000): void {
     this.context.updateAutonomy({
       followPlayer: playerName,
       followDistance: Math.max(0, followDistance),
       followLastError: null,
+      followExpiresAt: Date.now() + Math.max(5_000, leaseMs),
     })
   }
 
@@ -51,6 +53,7 @@ export class ReflexRuntime {
       followDistance: 2,
       followActive: false,
       followLastError: null,
+      followExpiresAt: null,
     })
   }
 
@@ -228,6 +231,7 @@ export class ReflexRuntime {
     const snapshot = this.context.getSnapshot()
     const followPlayer = snapshot.autonomy.followPlayer
     const followDistance = snapshot.autonomy.followDistance
+    const followExpiresAt = snapshot.autonomy.followExpiresAt
 
     if (!followPlayer) {
       this.stopAutoFollow(bot)
@@ -237,6 +241,11 @@ export class ReflexRuntime {
           followLastError: null,
         })
       }
+      return
+    }
+
+    if (followExpiresAt !== null && followExpiresAt <= Date.now()) {
+      this.clearAutoFollowTarget(bot)
       return
     }
 
@@ -290,6 +299,8 @@ export class ReflexRuntime {
 
     this.activeAutoFollowPlayer = null
     try {
+      if (bot?.bot?.pathfinder)
+        suppressNextPathStop(bot.bot)
       bot?.bot.pathfinder.stop()
     }
     catch {

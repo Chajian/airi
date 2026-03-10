@@ -3,6 +3,8 @@ import type { Logg } from '@guiiai/logg'
 import type { EventBus } from './event-bus'
 import type { RuleEngine } from './perception/rules'
 
+import { fileURLToPath } from 'node:url'
+
 import { useLogg } from '@guiiai/logg'
 import { asClass, asFunction, createContainer, InjectionMode } from 'awilix'
 
@@ -14,6 +16,8 @@ import { createEventBus } from './event-bus'
 import { PerceptionPipeline } from './perception/pipeline'
 import { createRuleEngine } from './perception/rules'
 import { ReflexManager } from './reflex/reflex-manager'
+
+const RULES_DIR = fileURLToPath(new URL('./perception/rules', import.meta.url))
 
 export interface ContainerServices {
   logger: Logg
@@ -53,7 +57,7 @@ export function createAgentContainer() {
         eventBus,
         logger: useLogg('ruleEngine').useGlobalConfig(),
         config: {
-          rulesDir: new URL('./perception/rules', import.meta.url).pathname,
+          rulesDir: RULES_DIR,
           slotMs: 20,
         },
       })

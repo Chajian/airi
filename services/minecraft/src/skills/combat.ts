@@ -7,6 +7,7 @@ import pathfinderModel from 'mineflayer-pathfinder'
 
 import { sleep } from '@moeru/std'
 
+import { pickupNearbyItems } from './actions/world-interactions'
 import { isHostile } from '../utils/mcdata'
 import { log } from './base'
 import { patchedGoto } from './patched-goto'
@@ -87,6 +88,9 @@ export async function attackEntity(
     await new Promise(resolve => setTimeout(resolve, 1000))
   }
 
+  mineflayer.bot.pvp.stop()
+  await sleep(500)
+  await pickupNearbyItems(mineflayer, 6)
   log(mineflayer, `Successfully killed ${entity.name}.`)
   return true
 }

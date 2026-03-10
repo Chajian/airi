@@ -6,10 +6,7 @@ import { useLogger } from '../utils/logger'
 const logger = useLogger()
 
 // --- ETA Calibration Constants ---
-const SPRINT_SPEED = 5.6 // blocks/s
-// NOTICE: WALK_SPEED kept as reference for non-sprinting ETA calculations
-
-const _WALK_SPEED = 4.3 // blocks/s
+const WALK_SPEED = 4.3 // blocks/s
 const JUMP_TIME = 0.6 // seconds per jump move
 const PARKOUR_TIME = 1.0 // seconds per parkour move
 const PLACE_TIME = 0.5 // seconds per block placement
@@ -17,6 +14,13 @@ const GRACE_FACTOR = 2.0 // multiply ETA by this for timeout
 const BASE_GRACE_S = 10 // minimum grace seconds
 const MIN_TIMEOUT_MS = 15_000 // absolute floor 15s
 const MAX_TIMEOUT_MS = 300_000 // absolute ceiling 5min
+const STALE_PATH_STOP_GRACE_MS = 250
+
+interface NavigationRuntimeState {
+  suppressPathStopUntil: number
+}
+
+const navigationRuntimeState = new WeakMap<object, NavigationRuntimeState>()
 
 // --- Progress / Stagnation ---
 const PROGRESS_INTERVAL_MS = 5_000 // check progress every 5s
@@ -66,6 +70,22 @@ function vecToCoord(v: Vec3): { x: number, y: number, z: number } {
   return { x: Math.round(v.x * 10) / 10, y: Math.round(v.y * 10) / 10, z: Math.round(v.z * 10) / 10 }
 }
 
+function getNavigationRuntimeState(bot: Bot): NavigationRuntimeState {
+  const existing = navigationRuntimeState.get(bot)
+  if (existing)
+    return existing
+
+  const created: NavigationRuntimeState = {
+    suppressPathStopUntil: 0,
+  }
+  navigationRuntimeState.set(bot, created)
+  return created
+}
+
+export function suppressNextPathStop(bot: Bot, durationMs = STALE_PATH_STOP_GRACE_MS): void {
+  getNavigationRuntimeState(bot).suppressPathStopUntil = Date.now() + durationMs
+}
+
 /**
  * Estimate real-world seconds to traverse a computed A* path.
  *
@@ -105,7 +125,7 @@ export function estimatePathTimeMs(path: MoveNode[]): number {
       // Normal walking move — estimate from node distance
       // Diagonal moves have cost √2, forward moves cost 1
       const walkDistance = node.cost >= 1.4 ? Math.SQRT2 : 1
-      totalTimeS += walkDistance / SPRINT_SPEED
+      totalTimeS += walkDistance / WALK_SPEED
     }
   }
 
@@ -138,6 +158,7 @@ export function patchedGoto(
   } = {},
 ): Promise<PathfindResult> {
   return new Promise((resolve) => {
+    const runtimeState = getNavigationRuntimeState(bot)
     const startPos = bot.entity.position.clone()
     const startTime = Date.now()
     let lastProgressPos = startPos.clone()
@@ -145,6 +166,7 @@ export function patchedGoto(
     let currentEstimatedMs = 0
     let currentTimeoutMs = MIN_TIMEOUT_MS
     let currentPathCost = 0
+    let sawPathUpdate = false
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let progressTimer: ReturnType<typeof setInterval> | null = null
     let settled = false
@@ -206,6 +228,7 @@ export function patchedGoto(
       }
       timeoutTimer = setTimeout(() => {
         logger.withFields({ elapsedMs: Date.now() - startTime, estimatedMs: currentEstimatedMs, timeoutMs: currentTimeoutMs }).log('Pathfinding timeout reached')
+        suppressNextPathStop(bot)
         try {
           bot.pathfinder.stop()
         }
@@ -221,6 +244,8 @@ export function patchedGoto(
     }
 
     function onPathUpdate(results: PathUpdateResult) {
+      sawPathUpdate = true
+
       // Recalculate ETA from the new path
       if (results.path && results.path.length > 0) {
         currentEstimatedMs = estimatePathTimeMs(results.path)
@@ -250,6 +275,12 @@ export function patchedGoto(
     }
 
     function onPathStop() {
+      if (!sawPathUpdate && Date.now() <= runtimeState.suppressPathStopUntil) {
+        runtimeState.suppressPathStopUntil = 0
+        logger.log('Ignoring stale path_stop from previous navigation cleanup')
+        return
+      }
+
       settle(buildResult(false, 'interrupted', 'Path was stopped'))
     }
 
@@ -285,6 +316,7 @@ export function patchedGoto(
       // Check stagnation limit
       if (stagnantTicks >= MAX_STAGNANT_TICKS) {
         logger.withFields({ stagnantTicks, pos: vecToCoord(currentPos) }).log('Pathfinding stagnation detected')
+        suppressNextPathStop(bot)
         try {
           bot.pathfinder.stop()
         }

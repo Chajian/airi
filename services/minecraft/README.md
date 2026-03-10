@@ -191,6 +191,8 @@ src/
 ### Commands
 
 - `pnpm dev` - Start the bot in development mode
+- `pnpm monitor:runtime -- --duration-minutes 60 --interval-seconds 60` - Run the Node-based runtime monitor in dry-run restart mode
+- `pnpm monitor:runtime -- --duration-minutes 240 --interval-seconds 60 --report-path .runlogs/nightly-monitor.jsonl --summary-path .runlogs/nightly-monitor.summary.json --full-snapshot` - Long-run monitor with explicit report/summary paths and full snapshot retention
 - `pnpm lint` - Run ESLint
 - `pnpm typecheck` - Run TypeScript type checking
 - `pnpm test` - Run tests

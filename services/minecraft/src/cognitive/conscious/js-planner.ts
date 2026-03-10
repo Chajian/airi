@@ -72,6 +72,13 @@ export interface RuntimeGlobals {
   actionQueue?: unknown
   noActionBudget?: unknown
   errorBurstGuard?: unknown
+  mission?: unknown
+  base?: unknown
+  survival?: unknown
+  watchdog?: unknown
+  safety?: unknown
+  optimizer?: unknown
+  strategy?: unknown
   currentInput?: unknown
   llmLog?: unknown
   setNoActionBudget?: (value: number) => { ok: true, remaining: number, default: number, max: number }
@@ -109,7 +116,7 @@ interface DescribeGlobalsOptions {
 
 export function extractJavaScriptCandidate(input: string): string {
   const trimmed = input.trim()
-  const fenced = trimmed.match(/^```(?:js|javascript|ts|typescript)?\s*([\s\S]*?)\s*```$/i)
+  const fenced = trimmed.match(/```(?:js|javascript|ts|typescript)?\s*([\s\S]*?)\s*```/i)
   if (fenced?.[1])
     return fenced[1].trim()
 
@@ -224,6 +231,13 @@ export class JavaScriptPlanner {
       { name: 'actionQueue', kind: 'object', readonly: true },
       { name: 'noActionBudget', kind: 'object', readonly: true },
       { name: 'errorBurstGuard', kind: 'object', readonly: true },
+      { name: 'mission', kind: 'object', readonly: true },
+      { name: 'base', kind: 'object', readonly: true },
+      { name: 'survival', kind: 'object', readonly: true },
+      { name: 'watchdog', kind: 'object', readonly: true },
+      { name: 'safety', kind: 'object', readonly: true },
+      { name: 'optimizer', kind: 'object', readonly: true },
+      { name: 'strategy', kind: 'object', readonly: true },
       { name: 'setNoActionBudget', kind: 'function', readonly: true },
       { name: 'getNoActionBudget', kind: 'function', readonly: true },
       { name: 'forget_conversation', kind: 'function', readonly: true },
@@ -267,6 +281,13 @@ export class JavaScriptPlanner {
       'actionQueue': globals.actionQueue ?? null,
       'noActionBudget': globals.noActionBudget ?? null,
       'errorBurstGuard': globals.errorBurstGuard ?? null,
+      'mission': globals.mission ?? null,
+      'base': globals.base ?? null,
+      'survival': globals.survival ?? null,
+      'watchdog': globals.watchdog ?? null,
+      'safety': globals.safety ?? null,
+      'optimizer': globals.optimizer ?? null,
+      'strategy': globals.strategy ?? null,
       'llmMessages': globals.llmInput?.messages ?? [],
       'llmSystemPrompt': globals.llmInput?.systemPrompt ?? '',
       'llmUserMessage': globals.llmInput?.userMessage ?? '',
@@ -445,6 +466,13 @@ export class JavaScriptPlanner {
     const actionQueue = deepFreeze(toStructuredClone(globals.actionQueue ?? null))
     const noActionBudget = deepFreeze(toStructuredClone(globals.noActionBudget ?? null))
     const errorBurstGuard = deepFreeze(toStructuredClone(globals.errorBurstGuard ?? null))
+    const mission = deepFreeze(toStructuredClone(globals.mission ?? null))
+    const base = deepFreeze(toStructuredClone(globals.base ?? null))
+    const survival = deepFreeze(toStructuredClone(globals.survival ?? null))
+    const watchdog = deepFreeze(toStructuredClone(globals.watchdog ?? null))
+    const safety = deepFreeze(toStructuredClone(globals.safety ?? null))
+    const optimizer = deepFreeze(toStructuredClone(globals.optimizer ?? null))
+    const strategy = deepFreeze(toStructuredClone(globals.strategy ?? null))
     const query = globals.mineflayer ? createQueryRuntime(globals.mineflayer) : undefined
 
     this.sandbox.prevRun = this.sandbox.lastRun ?? null
@@ -463,6 +491,13 @@ export class JavaScriptPlanner {
     this.sandbox.actionQueue = actionQueue
     this.sandbox.noActionBudget = noActionBudget
     this.sandbox.errorBurstGuard = errorBurstGuard
+    this.sandbox.mission = mission
+    this.sandbox.base = base
+    this.sandbox.survival = survival
+    this.sandbox.watchdog = watchdog
+    this.sandbox.safety = safety
+    this.sandbox.optimizer = optimizer
+    this.sandbox.strategy = strategy
     this.sandbox.setNoActionBudget = globals.setNoActionBudget ?? null
     this.sandbox.getNoActionBudget = globals.getNoActionBudget ?? null
     this.sandbox.forget_conversation = globals.forgetConversation ?? null
@@ -498,6 +533,29 @@ export class JavaScriptPlanner {
 
       if (keys.length === 1)
         return { [keys[0]]: firstArg }
+    }
+
+    const lastArg = args.at(-1)
+    if (args.length >= 2 && isRecord(lastArg)) {
+      const positionalArgs = args.slice(0, -1)
+      const params: Record<string, unknown> = {}
+
+      for (const [index, key] of keys.entries()) {
+        if (index >= positionalArgs.length)
+          break
+        params[key] = positionalArgs[index]
+      }
+
+      let mergedOptionCount = 0
+      for (const [key, value] of Object.entries(lastArg)) {
+        if (!keys.includes(key))
+          continue
+        params[key] = value
+        mergedOptionCount++
+      }
+
+      if (mergedOptionCount > 0)
+        return params
     }
 
     const params: Record<string, unknown> = {}

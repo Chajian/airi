@@ -7,6 +7,7 @@ import { matchesBlockAlias } from '../../skills/actions/block-type-normalizer'
 import { collectBlock } from '../../skills/actions/collect-block'
 import { discard, equip, putInChest, takeFromChest } from '../../skills/actions/inventory'
 import { activateNearestBlock, breakBlockAt, placeBlock } from '../../skills/actions/world-interactions'
+import { getNearestFreeSpace } from '../../skills/world'
 import { ActionError } from '../../utils/errors'
 import { describeRecipePlan } from '../../utils/recipe-planner'
 
@@ -21,6 +22,11 @@ function toCoord(pos: { x: number, y: number, z: number }) {
 
 function cloneVec3(pos: { x: number, y: number, z: number }): Vec3 {
   return new Vec3(pos.x, pos.y, pos.z)
+}
+
+function getSelfPos(mineflayer: { bot?: { entity?: { position?: { x: number, y: number, z: number } } } }): null | Vec3 {
+  const position = mineflayer?.bot?.entity?.position
+  return position ? cloneVec3(position) : null
 }
 
 export const actionsList: Action[] = [
@@ -78,13 +84,64 @@ export const actionsList: Action[] = [
         return entity ? cloneVec3(entity.position) : null
       }
 
-      const selfStart = cloneVec3(mineflayer.bot.entity.position)
+      const selfStart = getSelfPos(mineflayer)
+      if (!selfStart) {
+        return {
+          ok: false,
+          reason: 'interrupted',
+          target: { player_name, closeness },
+          startPos: null,
+          endPos: null,
+          movedDistance: 0,
+          distanceToTargetBefore: null,
+          distanceToTargetAfter: null,
+          elapsedMs: 0,
+          estimatedTimeMs: 0,
+          message: 'Bot position unavailable before goToPlayer; likely disconnected.',
+        }
+      }
       const targetStart = getPlayerPos()
       const distanceToTargetBefore = targetStart ? selfStart.distanceTo(targetStart) : null
 
-      const result = await skills.goToPlayer(mineflayer, player_name, closeness)
+      let result: Awaited<ReturnType<typeof skills.goToPlayer>>
+      try {
+        result = await skills.goToPlayer(mineflayer, player_name, closeness)
+      }
+      catch (error) {
+        if (!getSelfPos(mineflayer)) {
+          return {
+            ok: false,
+            reason: 'interrupted',
+            target: { player_name, closeness },
+            startPos: toCoord(selfStart),
+            endPos: null,
+            movedDistance: 0,
+            distanceToTargetBefore,
+            distanceToTargetAfter: null,
+            elapsedMs: 0,
+            estimatedTimeMs: 0,
+            message: 'Bot disconnected during goToPlayer.',
+          }
+        }
+        throw error
+      }
 
-      const selfEnd = cloneVec3(mineflayer.bot.entity.position)
+      const selfEnd = getSelfPos(mineflayer)
+      if (!selfEnd) {
+        return {
+          ok: false,
+          reason: 'interrupted',
+          target: { player_name, closeness },
+          startPos: toCoord(selfStart),
+          endPos: null,
+          movedDistance: 0,
+          distanceToTargetBefore,
+          distanceToTargetAfter: null,
+          elapsedMs: result.elapsedMs,
+          estimatedTimeMs: result.estimatedTimeMs,
+          message: 'Bot disconnected before goToPlayer completion.',
+        }
+      }
       const targetEnd = getPlayerPos()
       const distanceToTargetAfter = targetEnd ? selfEnd.distanceTo(targetEnd) : null
 
@@ -105,7 +162,7 @@ export const actionsList: Action[] = [
   },
   {
     name: 'followPlayer',
-    description: 'Set idle auto-follow target handled by reflex runtime. While idle, the bot will keep following this player until cleared.',
+    description: 'Start a short-lived assist follow handled by reflex runtime. Use only after a player explicitly asks you to follow or come with them.',
     execution: 'sync',
     readonly: true,
     schema: z.object({
@@ -117,13 +174,13 @@ export const actionsList: Action[] = [
       if (!reflexManager || typeof reflexManager.setFollowTarget !== 'function')
         throw new Error('Reflex follow manager is unavailable')
 
-      reflexManager.setFollowTarget(player_name, follow_dist)
-      return `Auto-follow enabled for player [${player_name}] at distance ${follow_dist}`
+      reflexManager.setFollowTarget(player_name, follow_dist, 45_000)
+      return `Short assist follow enabled for player [${player_name}] at distance ${follow_dist}`
     },
   },
   {
     name: 'clearFollowTarget',
-    description: 'Disable idle auto-follow. Use this before independent exploration or when you no longer want to shadow a player.',
+    description: 'Disable follow mode immediately and return to independent behavior.',
     execution: 'sync',
     readonly: true,
     schema: z.object({}),
@@ -148,13 +205,67 @@ export const actionsList: Action[] = [
       closeness: z.number().describe('0 If want to be exactly at the position, otherwise a positive number in blocks for leniency.').min(0),
     }),
     perform: mineflayer => async (x: number, y: number, z: number, closeness: number) => {
-      const selfStart = cloneVec3(mineflayer.bot.entity.position)
+      const selfStart = getSelfPos(mineflayer)
+      if (!selfStart) {
+        return {
+          ok: false,
+          reason: 'interrupted',
+          target: { x, y, z, closeness },
+          startPos: null,
+          endPos: null,
+          movedDistance: 0,
+          distanceToTargetBefore: null,
+          distanceToTargetAfter: null,
+          withinCloseness: false,
+          elapsedMs: 0,
+          estimatedTimeMs: 0,
+          message: 'Bot position unavailable before goToCoordinate; likely disconnected.',
+        }
+      }
       const targetVec = new Vec3(x, y, z)
       const distanceToTargetBefore = selfStart.distanceTo(targetVec)
 
-      const result = await skills.goToPosition(mineflayer, x, y, z, closeness)
+      let result: Awaited<ReturnType<typeof skills.goToPosition>>
+      try {
+        result = await skills.goToPosition(mineflayer, x, y, z, closeness)
+      }
+      catch (error) {
+        if (!getSelfPos(mineflayer)) {
+          return {
+            ok: false,
+            reason: 'interrupted',
+            target: { x, y, z, closeness },
+            startPos: toCoord(selfStart),
+            endPos: null,
+            movedDistance: 0,
+            distanceToTargetBefore,
+            distanceToTargetAfter: null,
+            withinCloseness: false,
+            elapsedMs: 0,
+            estimatedTimeMs: 0,
+            message: 'Bot disconnected during goToCoordinate.',
+          }
+        }
+        throw error
+      }
 
-      const selfEnd = cloneVec3(mineflayer.bot.entity.position)
+      const selfEnd = getSelfPos(mineflayer)
+      if (!selfEnd) {
+        return {
+          ok: false,
+          reason: 'interrupted',
+          target: { x, y, z, closeness },
+          startPos: toCoord(selfStart),
+          endPos: null,
+          movedDistance: 0,
+          distanceToTargetBefore,
+          distanceToTargetAfter: null,
+          withinCloseness: false,
+          elapsedMs: result.elapsedMs,
+          estimatedTimeMs: result.estimatedTimeMs,
+          message: 'Bot disconnected before goToCoordinate completion.',
+        }
+      }
       const distanceToTargetAfter = selfEnd.distanceTo(targetVec)
 
       return {
@@ -341,7 +452,16 @@ export const actionsList: Action[] = [
       type: z.string().describe('The block type to place.'),
     }),
     perform: mineflayer => async (type: string) => {
-      const pos = mineflayer.bot.entity.position
+      const fallbackPos = getSelfPos(mineflayer)
+      if (!fallbackPos) {
+        return {
+          ok: false,
+          reason: 'interrupted',
+          target: { type },
+          message: 'Bot position unavailable before placeHere; likely disconnected.',
+        }
+      }
+      const pos = getNearestFreeSpace(mineflayer, 1, 6) ?? fallbackPos
       await placeBlock(mineflayer, type, pos.x, pos.y, pos.z)
       return `Placed [${type}] here`
     },

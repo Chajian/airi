@@ -39,11 +39,41 @@ function createMineflayerStub() {
   } as any
 }
 
+function createTargetedFindBlocksStub() {
+  const blocks = new Map<string, any>()
+  for (let x = 1; x <= 200; x++) {
+    blocks.set(`${x},64,0`, { name: 'stone', position: new Vec3(x, 64, 0), diggable: true, boundingBox: 'block', transparent: false })
+  }
+  blocks.set('0,64,8', { name: 'oak_log', position: new Vec3(0, 64, 8), diggable: true, boundingBox: 'block', transparent: false })
+
+  return {
+    bot: {
+      entity: {
+        id: 99,
+        position: new Vec3(0, 64, 0),
+      },
+      entities: {},
+      inventory: {
+        items: () => [],
+      },
+      findBlocks: ({ matching, count }: { matching: (block: any) => boolean, count: number }) =>
+        Array.from(blocks.values())
+          .filter(block => matching(block))
+          .slice(0, count)
+          .map(block => block.position),
+      blockAt: (pos: Vec3) => blocks.get(`${pos.x},${pos.y},${pos.z}`) ?? null,
+    },
+  } as any
+}
+
 describe('query DSL', () => {
   it('supports composable ore name heuristics', () => {
     const query = createQueryRuntime(createMineflayerStub())
     const names = query.blocks().within(24).isOre().names().uniq().list()
     expect(names).toEqual(['coal_ore', 'ancient_debris'])
+    expect(query.blocks().within(24).isOre().count()).toBe(3)
+    expect(query.blocks().within(24).isOre().names().uniq().count()).toBe(2)
+    expect(query.blocks().within(24).isOre().names().uniq().join(' | ')).toBe('coal_ore | ancient_debris')
   })
 
   it('returns block snapshot at coordinate', () => {
@@ -77,12 +107,19 @@ describe('query DSL', () => {
   it('supports inventory helper methods for count/has/summary', () => {
     const query = createQueryRuntime(createMineflayerStub())
     expect(query.inventory().count('bread')).toBe(5)
+    expect(query.inventory().count()).toBe(21)
     expect(query.inventory().has('bread', 5)).toBe(true)
     expect(query.inventory().has('bread', 6)).toBe(false)
     expect(query.inventory().summary()).toEqual([
       { name: 'cobblestone', count: 16 },
       { name: 'bread', count: 5 },
     ])
+  })
+
+  it('supports entity count compatibility helper', () => {
+    const query = createQueryRuntime(createMineflayerStub())
+    expect(query.entities().within(8).count()).toBe(2)
+    expect(query.entities().within(4).whereType('zombie').count()).toBe(1)
   })
 
   it('returns self and snapshot views for one-shot state reads', () => {
@@ -97,5 +134,14 @@ describe('query DSL', () => {
       cobblestone: 16,
     })
     expect(snap.nearby.ores.map(b => b.name)).toEqual(['coal_ore', 'coal_ore', 'ancient_debris'])
+  })
+
+  it('uses targeted block matching for exact-name queries so rare blocks are not lost in generic sampling', () => {
+    const query = createQueryRuntime(createTargetedFindBlocksStub())
+
+    const target = query.blocks().within(24).limit(1).whereName(['oak_log']).first()
+
+    expect(target?.name).toBe('oak_log')
+    expect(target?.pos).toEqual({ x: 0, y: 64, z: 8 })
   })
 })

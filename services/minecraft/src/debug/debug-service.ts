@@ -9,6 +9,7 @@ import type {
   ReflexStateEvent,
   ReplExecutionResultEvent,
   ReplStateEvent,
+  RuntimeSnapshotEvent,
   ServerEvent,
   TraceEvent,
 } from './types'
@@ -218,6 +219,12 @@ export class DebugService {
         this.server.broadcast({
           type: 'debug:repl_result',
           payload: payload as ReplExecutionResultEvent,
+        })
+        break
+      case 'debug:runtime_snapshot':
+        this.server.broadcast({
+          type: 'debug:runtime_snapshot',
+          payload: payload as RuntimeSnapshotEvent,
         })
         break
       case 'conversation_update':

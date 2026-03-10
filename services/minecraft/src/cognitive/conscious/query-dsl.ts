@@ -43,6 +43,7 @@ interface InventorySummaryRecord {
 
 interface SelfQueryRecord {
   pos: { x: number, y: number, z: number }
+  connected: boolean
   health: number
   food: number
   heldItem: string | null
@@ -73,6 +74,14 @@ class NameQueryChain {
     return new NameQueryChain(this.values, this.predicates, true)
   }
 
+  public count(): number {
+    return this.list().length
+  }
+
+  public join(separator = ', '): string {
+    return this.list().join(separator)
+  }
+
   public list(): string[] {
     let result = this.values.filter(value => this.predicates.every(predicate => predicate(value)))
     if (this.dedupe)
@@ -85,12 +94,13 @@ interface BlockQueryState {
   range: number
   limit: number
   predicates: Array<(block: BlockRecord) => boolean>
+  exactNames: string[] | null
 }
 
 class BlockQueryChain {
   constructor(
     private readonly mineflayer: Mineflayer,
-    private readonly state: BlockQueryState = { range: 16, limit: 200, predicates: [] },
+    private readonly state: BlockQueryState = { range: 16, limit: 200, predicates: [], exactNames: null },
   ) {}
 
   private summarize() {
@@ -125,9 +135,13 @@ class BlockQueryChain {
   }
 
   public whereName(nameOrNames: string | string[]): BlockQueryChain {
-    const names = new Set((Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames]).map(name => name.toLowerCase()))
+    const names = [...new Set((Array.isArray(nameOrNames) ? nameOrNames : [nameOrNames]).map(name => name.toLowerCase()))]
+    const exactNames = this.state.exactNames
+      ? this.state.exactNames.filter(name => names.includes(name))
+      : names
     return this.clone({
-      predicates: [...this.state.predicates, block => names.has(block.name.toLowerCase())],
+      predicates: [...this.state.predicates, block => names.includes(block.name.toLowerCase())],
+      exactNames,
     })
   }
 
@@ -143,8 +157,12 @@ class BlockQueryChain {
     return this.list()[0] ?? null
   }
 
+  public count(): number {
+    return this.list().length
+  }
+
   public list(): BlockRecord[] {
-    const records = collectBlockRecords(this.mineflayer, this.state.range, this.state.limit)
+    const records = collectBlockRecords(this.mineflayer, this.state.range, this.state.limit, this.state.exactNames)
       .filter(block => this.state.predicates.every(predicate => predicate(block)))
       .sort((a, b) => a.distance - b.distance)
     return records.slice(0, this.state.limit)
@@ -210,6 +228,10 @@ class EntityQueryChain {
     return this.list()[0] ?? null
   }
 
+  public count(): number {
+    return this.list().length
+  }
+
   public list(): EntityRecord[] {
     const records = collectEntityRecords(this.mineflayer, this.state.range)
       .filter(entity => this.state.predicates.every(predicate => predicate(entity)))
@@ -268,7 +290,11 @@ class InventoryQueryChain {
     }, {} as Record<string, number>)
   }
 
-  public count(name: string): number {
+  public count(name?: string): number {
+    if (typeof name !== 'string' || !name.trim()) {
+      return this.list().reduce((sum, item) => sum + item.count, 0)
+    }
+
     const needle = name.toLowerCase()
     return this.list()
       .filter(item => item.name.toLowerCase() === needle)
@@ -326,11 +352,24 @@ function distanceBetween(a: { x: number, y: number, z: number }, b: { x: number,
   return Math.sqrt(dx * dx + dy * dy + dz * dz)
 }
 
-function collectBlockRecords(mineflayer: Mineflayer, range: number, limit: number): BlockRecord[] {
+function collectBlockRecords(mineflayer: Mineflayer, range: number, limit: number, exactNames: string[] | null = null): BlockRecord[] {
+  const exactNameSet = exactNames && exactNames.length > 0
+    ? new Set(exactNames.map(name => name.toLowerCase()))
+    : null
   const positions = mineflayer.bot.findBlocks({
-    matching: block => block !== null && block.name !== 'air',
+    matching: block => {
+      if (block === null)
+        return false
+      if (block.name === 'air')
+        return false
+      if (!exactNameSet)
+        return true
+      return exactNameSet.has(block.name.toLowerCase())
+    },
     maxDistance: range,
-    count: clamp(limit * 8, limit, 5000),
+    count: exactNameSet
+      ? clamp(limit * 16, limit, 5000)
+      : clamp(limit * 8, limit, 5000),
   })
   const selfPos = mineflayer.bot.entity.position
 
@@ -388,8 +427,12 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function toSelfRecord(mineflayer: Mineflayer): SelfQueryRecord {
+  const position = mineflayer.bot.entity?.position ?? mineflayer.lastKnownPos
+  const connected = Boolean(mineflayer.bot.entity?.position)
+  const safePos = position ? toPos(position) : { x: 0, y: 0, z: 0 }
   return {
-    pos: toPos(mineflayer.bot.entity.position),
+    pos: safePos,
+    connected,
     health: mineflayer.bot.health,
     food: mineflayer.bot.food,
     heldItem: mineflayer.bot.heldItem?.name ?? null,

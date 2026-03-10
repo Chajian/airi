@@ -41,12 +41,14 @@ export class ReflexManager {
     })
 
     const onStarted = () => {
+      this.markTaskActivity()
       if (this.inFlightActionsCount === 0)
         this.runtime.transitionMode('work', this.bot)
       this.inFlightActionsCount++
     }
 
     const onEnded = () => {
+      this.markTaskActivity()
       this.inFlightActionsCount = Math.max(0, this.inFlightActionsCount - 1)
       if (this.inFlightActionsCount === 0)
         this.runtime.transitionMode('idle', this.bot)
@@ -55,15 +57,18 @@ export class ReflexManager {
     this.deps.taskExecutor.on('action:started', onStarted)
     this.deps.taskExecutor.on('action:completed', onEnded)
     this.deps.taskExecutor.on('action:failed', onEnded)
+    this.deps.taskExecutor.on('action:cancelled', onEnded)
 
     this.unsubscribeTaskExecutor = () => {
       // Node's EventEmitter supports off() but we keep a fallback for compatibility.
       ; (this.deps.taskExecutor as any).off?.('action:started', onStarted)
       ; (this.deps.taskExecutor as any).off?.('action:completed', onEnded)
       ; (this.deps.taskExecutor as any).off?.('action:failed', onEnded)
+      ; (this.deps.taskExecutor as any).off?.('action:cancelled', onEnded)
       ; (this.deps.taskExecutor as any).removeListener?.('action:started', onStarted)
       ; (this.deps.taskExecutor as any).removeListener?.('action:completed', onEnded)
       ; (this.deps.taskExecutor as any).removeListener?.('action:failed', onEnded)
+      ; (this.deps.taskExecutor as any).removeListener?.('action:cancelled', onEnded)
     }
   }
 
@@ -95,8 +100,8 @@ export class ReflexManager {
     this.runtime.getContext().updateEnvironment(patch)
   }
 
-  public setFollowTarget(playerName: string, followDistance = 2): void {
-    this.runtime.setAutoFollowTarget(playerName, followDistance)
+  public setFollowTarget(playerName: string, followDistance = 2, leaseMs = 45_000): void {
+    this.runtime.setAutoFollowTarget(playerName, followDistance, leaseMs)
     this.emitReflexState()
   }
 
@@ -111,6 +116,12 @@ export class ReflexManager {
 
     this.runtime.tick(this.bot, 0)
     this.emitReflexState()
+  }
+
+  private markTaskActivity(now = Date.now()): void {
+    this.runtime.getContext().updateAutonomy({
+      lastTaskActivityAt: now,
+    })
   }
 
   private onSignal(event: TracedEvent<PerceptionSignal>): void {
@@ -161,6 +172,13 @@ export class ReflexManager {
 
     // Forward signals to conscious layer (Brain) ONLY when Reflex decides.
     if (this.shouldForwardToConscious(signal)) {
+      if (signal.type === 'saliency_high') {
+        this.deps.logger.withFields({
+          description: signal.description,
+          sourceId: signal.sourceId,
+          metadata: signal.metadata,
+        }).log('Reflex: forwarding saliency_high to conscious layer')
+      }
       this.deps.eventBus.emitChild(event, {
         type: `conscious:signal:${signal.type}`,
         payload: signal,

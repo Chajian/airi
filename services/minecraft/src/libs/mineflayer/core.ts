@@ -15,6 +15,7 @@ import { Components } from './components'
 import { Health } from './health'
 import { Memory } from './memory'
 import { ChatMessageHandler } from './message'
+import { suppressNextPathStop } from '../../skills/patched-goto'
 import { Status } from './status'
 import { Ticker } from './ticker'
 
@@ -38,13 +39,18 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
 
   public isCreative: boolean = false
   public allowCheats: boolean = false
+  public lastKnownPos: null | { x: number, y: number, z: number } = null
 
   private respawnRequestedAt: number | null = null
   private respawnTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempts: number = 0
   private isReconnecting: boolean = false
   private isStopping: boolean = false
   private reconnectPluginSetupPromise: Promise<void> = Promise.resolve()
+  private duplicateLoginCount: number = 0
+  private duplicateLoginWindowStart: number | null = null
+  private reconnectSuspendedUntil: number | null = null
 
   private options: MineflayerOptions
   private logger: Logg
@@ -67,6 +73,7 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     this.logger.withFields({ reason }).log('Interrupt requested')
 
     try {
+      suppressNextPathStop(this.bot);
       (this.bot).pathfinder?.stop?.()
     }
     catch { }
@@ -139,6 +146,9 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     mineflayer.bot.once('spawn', () => {
       mineflayer.ready = true
       mineflayer.logger.log('Bot ready')
+      mineflayer.duplicateLoginCount = 0
+      mineflayer.duplicateLoginWindowStart = null
+      mineflayer.reconnectSuspendedUntil = null
     })
 
     mineflayer.bot.on('spawn', () => {
@@ -177,8 +187,9 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     })
 
     mineflayer.bot.on('kicked', (reason: string) => {
-      mineflayer.logger.withFields({ reason }).error('Bot was kicked')
-      mineflayer.tryReconnect('kicked')
+      const normalized = mineflayer.normalizeDisconnectReason(reason)
+      mineflayer.logger.withFields({ reason: normalized }).error('Bot was kicked')
+      mineflayer.tryReconnect(normalized ?? 'kicked')
     })
 
     mineflayer.bot.on('end', (reason) => {
@@ -219,6 +230,14 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       mineflayer.status.update(mineflayer)
       mineflayer.isCreative = mineflayer.bot.game?.gameMode === 'creative'
       mineflayer.allowCheats = false
+      const position = mineflayer.bot.entity?.position
+      if (position) {
+        mineflayer.lastKnownPos = {
+          x: position.x,
+          y: position.y,
+          z: position.z,
+        }
+      }
     })
 
     return mineflayer
@@ -251,6 +270,11 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
   public async stop() {
     this.isStopping = true
 
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+
     for (const plugin of this.options?.plugins || []) {
       if (plugin.beforeCleanup) {
         await plugin.beforeCleanup(this)
@@ -277,6 +301,20 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     }
   }
 
+  private getReconnectDelayMs(reason: string, attempt: number): number {
+    if (this.isDuplicateLoginReason(reason)) {
+      return this.recordDuplicateLoginDelay()
+    }
+
+    return Math.min(5000, attempt * 500)
+  }
+
+  // Detect duplicate-login disconnect reasons for backoff and suspension.
+  private isDuplicateLoginReason(reason: string): boolean {
+    const normalized = String(reason ?? '').toLowerCase()
+    return normalized.includes('duplicate_login') || normalized.includes('duplicate login')
+  }
+
   private tryReconnect(reason: string) {
     const reconnectConfig = this.options.reconnect
     if (!reconnectConfig?.enabled || this.isStopping || this.isReconnecting) {
@@ -299,6 +337,38 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       maxRetries,
     }).log('Reconnecting...')
 
+    const delayMs = this.getReconnectDelayMs(reason, this.reconnectAttempts)
+    if (delayMs > 0) {
+      if (this.reconnectTimer)
+        clearTimeout(this.reconnectTimer)
+
+      const now = Date.now()
+      if (this.isDuplicateLoginReason(reason)) {
+        const suspendedMs = this.reconnectSuspendedUntil && this.reconnectSuspendedUntil > now
+          ? this.reconnectSuspendedUntil - now
+          : null
+        this.logger.withFields({
+          delayMs,
+          duplicateLoginCount: this.duplicateLoginCount,
+          duplicateLoginWindowStart: this.duplicateLoginWindowStart,
+          reconnectSuspendedUntil: this.reconnectSuspendedUntil,
+          suspendedMs,
+        }).log(suspendedMs ? 'Reconnect suspended due to duplicate_login' : 'Reconnect backoff due to duplicate_login')
+      }
+      else {
+        this.logger.withFields({ delayMs }).log('Reconnect delayed')
+      }
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null
+        this.performReconnect()
+      }, delayMs)
+      return
+    }
+
+    this.performReconnect()
+  }
+
+  private performReconnect() {
     try {
       // Clean up old bot
       this.ready = false
@@ -322,6 +392,26 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       this.logger.errorWithError('Reconnect failed', err as Error)
       this.isReconnecting = false
     }
+  }
+
+  private recordDuplicateLoginDelay(): number {
+    const windowMs = 5 * 60 * 1000
+    const now = Date.now()
+    if (!this.duplicateLoginWindowStart || now - this.duplicateLoginWindowStart > windowMs) {
+      this.duplicateLoginWindowStart = now
+      this.duplicateLoginCount = 0
+    }
+
+    this.duplicateLoginCount += 1
+    if (this.duplicateLoginCount >= 3) {
+      this.reconnectSuspendedUntil = now + 5 * 60 * 1000
+    }
+
+    if (this.reconnectSuspendedUntil && this.reconnectSuspendedUntil > now) {
+      return this.reconnectSuspendedUntil - now
+    }
+
+    return Math.min(60000, 15000 + (this.duplicateLoginCount - 1) * 15000)
   }
 
   private setupBotEventHandlers() {
@@ -353,6 +443,9 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       this.reconnectAttempts = 0
       this.isReconnecting = false
       this.logger.log('Bot ready (reconnected)')
+      this.duplicateLoginCount = 0
+      this.duplicateLoginWindowStart = null
+      this.reconnectSuspendedUntil = null
     })
 
     this.bot.on('spawn', () => {
@@ -391,8 +484,9 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     })
 
     this.bot.on('kicked', (reason: string) => {
-      this.logger.withFields({ reason }).error('Bot was kicked')
-      this.tryReconnect('kicked')
+      const normalized = this.normalizeDisconnectReason(reason)
+      this.logger.withFields({ reason: normalized }).error('Bot was kicked')
+      this.tryReconnect(normalized ?? 'kicked')
     })
 
     this.bot.on('end', (reason) => {
@@ -423,6 +517,29 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
         }
       }
     })
+  }
+
+  private normalizeDisconnectReason(reason: unknown): string {
+    if (typeof reason === 'string')
+      return reason
+
+    if (reason && typeof reason === 'object') {
+      const candidate = reason as Record<string, any>
+      const translateValue = candidate?.value?.translate?.value
+        ?? candidate?.translate?.value
+        ?? candidate?.value?.translate
+      if (typeof translateValue === 'string')
+        return translateValue
+
+      try {
+        const serialized = JSON.stringify(reason)
+        if (serialized && serialized !== '{}')
+          return serialized
+      }
+      catch { }
+    }
+
+    return String(reason ?? 'unknown')
   }
 
   private handleCommand() {

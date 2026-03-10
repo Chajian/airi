@@ -38,4 +38,14 @@ if (x > 0) {
     expect(normalized).toContain('globalThis.x = 1;')
     expect(normalized).not.toContain('return (')
   })
+
+  it('salvages leading natural-language lines before code', () => {
+    const normalized = normalizeReplScript(`
+I will craft a wooden pickaxe first.
+await skip()
+`)
+
+    expect(normalized).toContain('await skip()')
+    expect(normalized).not.toContain('I will craft a wooden pickaxe first.')
+  })
 })

@@ -40,6 +40,8 @@ export interface ReflexAutonomyState {
   followDistance: number
   followActive: boolean
   followLastError: string | null
+  followExpiresAt: number | null
+  lastTaskActivityAt: number | null
 }
 
 export interface ReflexContextState {
@@ -93,6 +95,8 @@ export class ReflexContext {
         followDistance: 2,
         followActive: false,
         followLastError: null,
+        followExpiresAt: null,
+        lastTaskActivityAt: null,
       },
     }
   }

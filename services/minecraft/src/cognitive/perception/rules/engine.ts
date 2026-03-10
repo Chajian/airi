@@ -261,6 +261,15 @@ export class RuleEngine {
       timestamp: Date.now(),
     })
 
+    if (signal.type === 'saliency_high') {
+      this.deps.logger.withFields({
+        ruleName: rule.name,
+        description: signal.description,
+        sourceId: signal.sourceId,
+        metadata: signal.metadata,
+      }).log('RuleEngine: emitted saliency_high signal')
+    }
+
     // Emit as child of source event
     this.deps.eventBus.emitChild(sourceEvent, {
       type: `signal:${signal.type}`,

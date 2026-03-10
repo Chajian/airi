@@ -10,6 +10,7 @@ import { actionsList } from './llm-actions'
 export class ActionRegistry {
   private actions: Action[]
   private mineflayer: Mineflayer | null = null
+  private readonly disconnectSafeActions = new Set(['giveUp', 'skip', 'stop'])
 
   constructor() {
     this.actions = actionsList
@@ -40,6 +41,14 @@ export class ActionRegistry {
     const action = this.actions.find(a => a.name === step.tool)
     if (!action) {
       throw new Error(`Unknown action: ${step.tool}`)
+    }
+
+    if (!this.mineflayer.bot?.entity?.position && !this.disconnectSafeActions.has(step.tool)) {
+      return {
+        ok: false,
+        reason: 'interrupted',
+        message: `Bot disconnected before action: ${step.tool}`,
+      }
     }
 
     const actionFn = action.perform(this.mineflayer)

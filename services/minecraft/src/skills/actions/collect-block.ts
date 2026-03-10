@@ -6,6 +6,7 @@ import pathfinder from 'mineflayer-pathfinder'
 
 import { ActionError } from '../../utils/errors'
 import { useLogger } from '../../utils/logger'
+import { McData } from '../../utils/mcdata'
 import { breakBlockAt } from '../blocks'
 import { patchedGoto } from '../patched-goto'
 import { getNearestBlocks } from '../world'
@@ -14,26 +15,31 @@ import { ensurePickaxe } from './ensure'
 import { pickupNearbyItems } from './world-interactions'
 
 const logger = useLogger()
+const MAX_TARGET_FAILURES = 2
+const MAX_NAVIGATION_FAILURES = 8
+const MAX_COLLECTION_TIME_MS = 45_000
+const MAX_OUTER_PASSES = 12
 
 function isMessagable(err: unknown): err is { message: string } {
   return (err instanceof Error || (typeof err === 'object' && !!err && 'message' in err && typeof err.message === 'string'))
 }
 
-export async function collectBlock(
-  mineflayer: Mineflayer,
-  blockType: string,
-  num = 1,
-  range = 16,
-): Promise<number> {
-  if (num < 1) {
-    logger.log(`Invalid number of blocks to collect: ${num}.`)
-    return 0
-  }
+function isRetryableNavigationFailure(reason: string): boolean {
+  return reason === 'noPath'
+    || reason === 'timeout'
+    || reason === 'stagnation'
+    || reason === 'interrupted'
+}
 
+function blockKey(block: Block): string {
+  return `${block.position.x},${block.position.y},${block.position.z}`
+}
+
+function resolveCollectibleBlockTypes(mineflayer: Mineflayer, blockType: string): string[] {
   const normalizedBlockType = blockType.trim().toLowerCase()
   const blockTypes = new Set(expandBlockAliases(normalizedBlockType))
+  const mcData = McData.fromBot(mineflayer.bot)
 
-  // Add block variants
   if (
     [
       'coal',
@@ -49,17 +55,41 @@ export async function collectBlock(
     blockTypes.add(`${normalizedBlockType}_ore`)
     blockTypes.add(`deepslate_${normalizedBlockType}_ore`)
   }
-  if (normalizedBlockType.endsWith('ore')) {
+  if (normalizedBlockType.endsWith('ore'))
     blockTypes.add(`deepslate_${normalizedBlockType}`)
-  }
-  if (normalizedBlockType === 'dirt') {
+  if (normalizedBlockType === 'dirt')
     blockTypes.add('grass_block')
+
+  return [...blockTypes].filter(name => mcData.getBlockId(name) !== 0)
+}
+
+export async function collectBlock(
+  mineflayer: Mineflayer,
+  blockType: string,
+  num = 1,
+  range = 24,
+): Promise<number> {
+  if (num < 1) {
+    logger.log(`Invalid number of blocks to collect: ${num}.`)
+    return 0
   }
 
+  const blockTypes = resolveCollectibleBlockTypes(mineflayer, blockType)
+  const startedAt = Date.now()
+  const failedTargets = new Map<string, number>()
+  let navigationFailures = 0
+  let outerPasses = 0
   let collected = 0
 
-  while (collected < num) {
-    const blocks = getNearestBlocks(mineflayer, [...blockTypes], range)
+  while (
+    collected < num
+    && navigationFailures < MAX_NAVIGATION_FAILURES
+    && Date.now() - startedAt < MAX_COLLECTION_TIME_MS
+    && outerPasses < MAX_OUTER_PASSES
+  ) {
+    outerPasses += 1
+    const blocks = getNearestBlocks(mineflayer, blockTypes, range)
+      .filter(block => (failedTargets.get(blockKey(block)) ?? 0) < MAX_TARGET_FAILURES)
 
     if (blocks.length === 0) {
       if (collected === 0)
@@ -71,7 +101,6 @@ export async function collectBlock(
     const block = blocks[0]
 
     try {
-      // Equip appropriate tool
       if (mineflayer.bot.game.gameMode !== 'creative') {
         await mineflayer.bot.tool.equipForBlock(block)
         let itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
@@ -79,7 +108,6 @@ export async function collectBlock(
           logger.log(`Don't have right tools to harvest ${block.name}.`)
           if (block.name.includes('ore') || block.name.includes('stone')) {
             await ensurePickaxe(mineflayer)
-            // Re-equip after crafting/ensuring tool and re-check harvestability.
             await mineflayer.bot.tool.equipForBlock(block)
             itemId = mineflayer.bot.heldItem ? mineflayer.bot.heldItem.type : null
           }
@@ -93,14 +121,18 @@ export async function collectBlock(
         }
       }
 
-      // Implement vein mining
-      const veinBlocks = findVeinBlocks(mineflayer, block, 100, range, 1)
+      const veinBlockLimit = block.name.endsWith('_log')
+        ? Math.max(4, Math.min(12, num * 3))
+        : 100
+      const veinBlocks = findVeinBlocks(mineflayer, block, veinBlockLimit, range, 1)
+        .filter(veinBlock => (failedTargets.get(blockKey(veinBlock)) ?? 0) < MAX_TARGET_FAILURES)
 
       for (const veinBlock of veinBlocks) {
         if (collected >= num)
           break
+        if (navigationFailures >= MAX_NAVIGATION_FAILURES || Date.now() - startedAt >= MAX_COLLECTION_TIME_MS)
+          break
 
-        // Move to the block using pathfinder
         const goal = new pathfinder.goals.GoalGetToBlock(
           veinBlock.position.x,
           veinBlock.position.y,
@@ -108,16 +140,19 @@ export async function collectBlock(
         )
         const navResult = await patchedGoto(mineflayer.bot, goal)
         if (!navResult.ok) {
-          logger.log(`Failed to reach ${blockType} block: ${navResult.reason} — ${navResult.message}`)
+          logger.log(`Failed to reach ${blockType} block: ${navResult.reason} - ${navResult.message}`)
+          if (isRetryableNavigationFailure(navResult.reason)) {
+            navigationFailures += 1
+            const key = blockKey(veinBlock)
+            failedTargets.set(key, (failedTargets.get(key) ?? 0) + 1)
+          }
           continue
         }
 
-        // Break the block and collect drops
         await mineAndCollect(mineflayer, veinBlock)
-
+        failedTargets.delete(blockKey(veinBlock))
         collected++
 
-        // Check if inventory is full
         if (mineflayer.bot.inventory.emptySlotCount() === 0) {
           logger.log('Inventory is full, cannot collect more items.')
           break
@@ -131,7 +166,6 @@ export async function collectBlock(
       }
 
       if (err instanceof ActionError && (err.code === 'CRAFTING_FAILED' || err.code === 'RESOURCE_MISSING')) {
-        // Don't get stuck in retry loop
         throw err
       }
 
@@ -139,19 +173,20 @@ export async function collectBlock(
     }
   }
 
+  if (navigationFailures >= MAX_NAVIGATION_FAILURES)
+    logger.log(`Stopping ${blockType} collection after repeated navigation failures (${navigationFailures}).`)
+  if (Date.now() - startedAt >= MAX_COLLECTION_TIME_MS)
+    logger.log(`Stopping ${blockType} collection after ${MAX_COLLECTION_TIME_MS}ms budget.`)
+
   logger.log(`Collected ${collected} ${blockType}(s).`)
   return collected
 }
 
-// Helper function to mine a block and collect drops
 async function mineAndCollect(mineflayer: Mineflayer, block: Block): Promise<void> {
-  // Break the block
   await breakBlockAt(mineflayer, block.position.x, block.position.y, block.position.z)
-  // Use your existing function to pick up nearby items
   await pickupNearbyItems(mineflayer, 5)
 }
 
-// Function to find connected blocks (vein mining)
 function findVeinBlocks(
   mineflayer: Mineflayer,
   startBlock: Block,
@@ -180,12 +215,11 @@ function findVeinBlocks(
 
     veinBlocks.push(block)
 
-    // Check neighboring blocks within floodRadius
     for (let dx = -floodRadius; dx <= floodRadius; dx++) {
       for (let dy = -floodRadius; dy <= floodRadius; dy++) {
         for (let dz = -floodRadius; dz <= floodRadius; dz++) {
           if (dx === 0 && dy === 0 && dz === 0)
-            continue // Skip the current block
+            continue
           const neighborPos = block.position.offset(dx, dy, dz)
           const neighborBlock = mineflayer.bot.blockAt(neighborPos)
           if (neighborBlock && !visited.has(neighborPos.toString())) {

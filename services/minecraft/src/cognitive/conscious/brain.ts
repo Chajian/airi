@@ -17,6 +17,12 @@ import type { CancellationToken } from './task-state'
 import { config } from '../../composables/config'
 import { DebugService } from '../../debug'
 import { ActionError } from '../../utils/errors'
+import { BaseManager } from '../autonomy/base-manager'
+import { AutonomyDiagnosisManager } from '../autonomy/diagnosis-manager'
+import { LearningJournal } from '../autonomy/learning-journal'
+import { MissionManager } from '../autonomy/mission-manager'
+import { SurvivalManager } from '../autonomy/survival-manager'
+import { AUTONOMY_TICK_SOURCE_ID } from '../autonomy/types'
 import {
 
   buildContextHistoryMessage,
@@ -27,6 +33,7 @@ import { buildConsciousContextView } from './context-view'
 import { createHistoryRuntime } from './history-query'
 import { JavaScriptPlanner } from './js-planner'
 import { createLlmLogRuntime } from './llm-log'
+import { createQueryRuntime } from './query-dsl'
 import {
   isLikelyAuthOrBadArgError,
   isRateLimitError,
@@ -198,8 +205,9 @@ interface ErrorBurstGuardState {
   triggeredAtTurnId: number
 }
 
-function truncateForPrompt(value: string, maxLength = 220): string {
-  return value.length <= maxLength ? value : `${value.slice(0, maxLength - 1)}...`
+function truncateForPrompt(value: unknown, maxLength = 220): string {
+  const normalized = typeof value === 'string' ? value : String(value ?? '')
+  return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 1)}...`
 }
 
 function stringifyForLog(value: unknown): string {
@@ -246,9 +254,25 @@ function getEventPriority(event: BotEvent): number {
   }
   if (event.source.type === 'system' && event.source.id === NO_ACTION_FOLLOWUP_SOURCE_ID)
     return EVENT_PRIORITY_NO_ACTION_FOLLOWUP
+  if (event.source.type === 'system' && event.source.id === AUTONOMY_TICK_SOURCE_ID)
+    return EVENT_PRIORITY_FEEDBACK
   if (event.type === 'feedback')
     return EVENT_PRIORITY_FEEDBACK
   return EVENT_PRIORITY_PERCEPTION
+}
+
+function getExplicitActionFailure(result: unknown): { reason?: string, message?: string } | null {
+  if (!result || typeof result !== 'object')
+    return null
+
+  const candidate = result as { ok?: unknown, reason?: unknown, message?: unknown }
+  if (candidate.ok !== false)
+    return null
+
+  return {
+    reason: typeof candidate.reason === 'string' ? candidate.reason : undefined,
+    message: typeof candidate.message === 'string' ? candidate.message : undefined,
+  }
 }
 
 export class Brain {
@@ -263,6 +287,9 @@ export class Brain {
   private currentCancellationToken: CancellationToken | undefined
   private givenUp = false
   private giveUpReason: string | undefined
+  private givenUpAt: number | null = null
+  private lastPlayerChatAt = 0
+  private lastAutonomyTurnAt = 0
   private lastContextView: string | undefined
   private lastReplOutcome: ReplOutcomeSummary | undefined
   private conversationHistory: Message[] = []
@@ -276,6 +303,11 @@ export class Brain {
   private currentInputEnvelope: RuntimeInputEnvelope | null = null
   private readonly llmLogRuntime = createLlmLogRuntime(() => this.llmLogEntries)
   private readonly patternRuntime = createPatternRuntime(PATTERN_CATALOG)
+  private readonly missionManager = new MissionManager(config.auto.watchdogStuckMs)
+  private readonly baseManager = new BaseManager()
+  private readonly survivalManager = new SurvivalManager()
+  private readonly diagnosisManager = new AutonomyDiagnosisManager()
+  private readonly learningJournal = new LearningJournal()
 
   // Context boundary state
   private archivedContexts: ArchivedContext[] = []
@@ -302,6 +334,7 @@ export class Brain {
   private actionQueueUpdatedAt = Date.now()
   private isActionWorkerRunning = false
   private completedControlActionsSinceLastFeedback = 0
+  private pendingDeterministicExecutorFeedback = false
   private noActionFollowupBudgetRemaining = NO_ACTION_FOLLOWUP_BUDGET_DEFAULT
   private noActionFollowupLastSignature: string | null = null
   private noActionFollowupStagnationCount = 0
@@ -310,6 +343,7 @@ export class Brain {
   private unsubscribeEventBus: (() => void) | null = null
   private onActionCompleted: ((...args: any[]) => void) | null = null
   private onActionFailed: ((...args: any[]) => void) | null = null
+  private isAutonomyDiagnosisReflectionRunning = false
 
   constructor(private readonly deps: BrainDeps) {
     this.debugService = DebugService.getInstance()
@@ -321,6 +355,13 @@ export class Brain {
 
     // Perception Handler
     this.unsubscribeEventBus = this.deps.eventBus.subscribe<PerceptionSignal>('conscious:signal:*', (event: TracedEvent<PerceptionSignal>) => {
+      if (event.payload.type === 'saliency_high') {
+        this.deps.logger.withFields({
+          description: event.payload.description,
+          sourceId: event.payload.sourceId,
+          metadata: event.payload.metadata,
+        }).log('Brain: received saliency_high perception signal')
+      }
       this.enqueueEvent(bot, {
         type: 'perception',
         payload: event.payload,
@@ -332,6 +373,7 @@ export class Brain {
     // Action telemetry logger
     this.onActionCompleted = async ({ action, result }: { action: ActionInstruction, result: unknown }) => {
       this.deps.logger.log('INFO', `Brain: Action completed: ${action.tool}`)
+      this.missionManager.noteActionSuccess(action.tool)
       this.appendLlmLog({
         turnId: this.turnCounter,
         kind: 'feedback',
@@ -353,6 +395,8 @@ export class Brain {
       if (action.tool === 'giveUp') {
         this.givenUp = true
         this.giveUpReason = typeof action.params?.reason === 'string' ? action.params.reason : undefined
+        this.givenUpAt = Date.now()
+        this.missionManager.noteGiveUp(this.giveUpReason)
 
         try {
           const reason = this.giveUpReason ? `: ${this.giveUpReason}` : ''
@@ -376,6 +420,7 @@ export class Brain {
 
     this.onActionFailed = async ({ action, error }: { action: ActionInstruction, error: Error }) => {
       this.deps.logger.withError(error).warn(`Brain: Action failed: ${action.tool}`)
+      this.missionManager.noteActionFailure(action.tool, error?.message || String(error))
       this.appendLlmLog({
         turnId: this.turnCounter,
         kind: 'feedback',
@@ -458,6 +503,23 @@ export class Brain {
       conversationHistory: this.cloneMessages(this.conversationHistory),
       llmLogEntries: [...this.llmLogEntries],
     }
+  }
+
+  public getRuntimeMonitorSnapshot(botOverride?: MineflayerWithAgents | null): Record<string, unknown> {
+    const mineflayer = botOverride ?? this.runtimeMineflayer
+    const query = mineflayer ? createQueryRuntime(mineflayer) : null
+
+    return JSON.parse(JSON.stringify({
+      now: Date.now(),
+      self: query?.self() ?? null,
+      actionQueue: this.getActionQueueSnapshot(),
+      mission: this.missionManager.getMission(),
+      base: this.baseManager.getState(),
+      survival: this.survivalManager.getState(),
+      watchdog: this.missionManager.getWatchdog(),
+      safety: this.missionManager.getSafety(),
+      optimizer: this.missionManager.getOptimizer(),
+    })) as Record<string, unknown>
   }
 
   public setPaused(paused: boolean): boolean {
@@ -794,6 +856,258 @@ export class Brain {
     return normalizeReplScript(code)
   }
 
+  private getDeterministicAutonomyTemplate(context?: {
+    bot?: MineflayerWithAgents
+    mission?: null | {
+      templatePatternId: string | null
+      nextStepId?: string | null
+      lastFailureReason?: string | null
+    }
+    base?: {
+      anchor: null | { x: number, y: number, z: number }
+      hasBed: boolean
+      hasChest: boolean
+      hasFurnace: boolean
+      isReady: boolean
+    }
+    survival?: {
+      mode: string
+      timePhase?: string
+      nearbyHostiles?: number
+      suggestedTemplates: string[]
+      shouldReturnBase: boolean
+    }
+    safety: {
+      status: 'safe' | 'recovering' | 'critical'
+      food?: number
+      shouldPauseAutonomy: boolean
+      deathLoopSuspected: boolean
+      recentDamageAgeMs: number | null
+    }
+    watchdog?: {
+      status: 'healthy' | 'idle' | 'stuck'
+      queueStalled?: boolean
+    }
+    optimizer?: {
+      failures: Array<{ id: string }>
+      templates: Array<{
+        patternId: string
+        runs: number
+        successes: number
+        failures: number
+        neutral: number
+        successRate: number
+        lastOutcome: 'success' | 'failure' | 'neutral'
+      }>
+    }
+    strategy?: {
+      selectedExperiment: null | { basedOn: string, accepted: boolean }
+    }
+  }): null | { patternId: string, code: string, kind: 'mission' | 'safety' } {
+    const bot = context?.bot
+    const mission = context?.mission ?? this.missionManager.getMission()
+    const base = context?.base ?? this.baseManager.getState()
+    const survival = context?.survival ?? this.survivalManager.getState()
+    const safety = context?.safety ?? this.missionManager.getSafety()
+    const watchdog = context?.watchdog ?? this.missionManager.getWatchdog()
+    const optimizer = context?.optimizer ?? this.missionManager.getOptimizer()
+    const strategy = context?.strategy ?? this.missionManager.getStrategy()
+    const selectedFailure = strategy.selectedExperiment?.accepted
+      ? strategy.selectedExperiment.basedOn
+      : optimizer.failures[0]?.id
+    const immediateLogSearchDeadEnd = this.isImmediateLogSearchDeadEnd(mission)
+    const hasActiveMissionFailure = Boolean(mission?.lastFailureReason)
+    const shelterRecoveryAnchored = survival.mode === 'shelter_recovery' && Boolean(base.anchor)
+    const shelterTemplateSuggested = shelterRecoveryAnchored
+      && survival.suggestedTemplates.includes('base.basic_shelter_setup')
+
+    if (shelterTemplateSuggested && this.canUseDeterministicTemplate('base.basic_shelter_setup', bot, base, survival)) {
+      const shelterPattern = this.patternRuntime.get('base.basic_shelter_setup')
+      if (shelterPattern) {
+        return {
+          patternId: shelterPattern.id,
+          code: shelterPattern.code,
+          kind: 'mission',
+        }
+      }
+    }
+
+    const templatePerformance = new Map(optimizer.templates.map(template => [template.patternId, template]))
+    const candidates: Array<{ patternId: string, kind: 'mission' | 'safety', priority: number }> = []
+    const pushCandidate = (patternId: string | null | undefined, kind: 'mission' | 'safety', priority: number) => {
+      if (!patternId)
+        return
+      if (candidates.some(candidate => candidate.patternId === patternId))
+        return
+      candidates.push({ patternId, kind, priority })
+    }
+
+    for (const patternId of survival.suggestedTemplates) {
+      const priority = patternId.startsWith('survival.')
+        ? 110
+        : patternId.startsWith('base.')
+          ? 85
+          : 75
+      pushCandidate(patternId, patternId.startsWith('survival.') ? 'safety' : 'mission', priority)
+    }
+
+    if (safety.deathLoopSuspected || selectedFailure === 'death_loop') {
+      pushCandidate('survival.death_loop_stabilize', 'safety', 100)
+      pushCandidate('survival.cover_heal_recover', 'safety', 90)
+    }
+    else if (safety.status !== 'safe' && (safety.recentDamageAgeMs !== null || selectedFailure === 'critical_damage_pressure')) {
+      pushCandidate('survival.cover_heal_recover', 'safety', 100)
+    }
+
+    if (!safety.shouldPauseAutonomy && mission?.templatePatternId && !shelterRecoveryAnchored)
+      pushCandidate(mission.templatePatternId, 'mission', 70)
+
+    const urgentFoodTemplateNeeded = mission?.nextStepId === 'collect_food'
+      || mission?.nextStepId === 'eat_food'
+      || mission?.nextStepId === 'secure_food_buffer'
+      || (safety.food ?? 20) <= 12
+    if (selectedFailure === 'food_insecurity' && urgentFoodTemplateNeeded)
+      pushCandidate('resource.collect_food_local_scan', 'mission', 65)
+
+    const logMissionStuck = mission?.nextStepId === 'collect_logs' && (watchdog.status === 'stuck' || watchdog.queueStalled === true)
+    if (!shelterRecoveryAnchored && (logMissionStuck || immediateLogSearchDeadEnd || (selectedFailure === 'resource_scan_dead_end' && hasActiveMissionFailure))) {
+      pushCandidate(
+        'resource.log_search_backoff',
+        'mission',
+        logMissionStuck ? 140 : immediateLogSearchDeadEnd ? 98 : 92,
+      )
+    }
+
+    if (survival.shouldReturnBase && base.anchor) {
+      pushCandidate(
+        'survival.return_to_safe_base',
+        'safety',
+        watchdog.status === 'stuck' || watchdog.queueStalled === true ? 130 : 95,
+      )
+    }
+
+    const selectedCandidate = candidates
+      .map((candidate) => {
+        const performance = templatePerformance.get(candidate.patternId)
+        const executable = this.canUseDeterministicTemplate(candidate.patternId, bot, base, survival)
+        const rawBlocked = performance
+          ? (
+              (performance.runs >= 2 && performance.failures >= 2 && performance.successes === 0)
+              || (performance.runs >= 3 && performance.successRate < 0.34 && performance.lastOutcome === 'failure')
+            )
+          : false
+        const blocked = shelterRecoveryAnchored && candidate.patternId === 'base.basic_shelter_setup'
+          ? false
+          : rawBlocked
+        const score = candidate.priority
+          + (performance ? performance.successes * 8 : 0)
+          + (performance?.lastOutcome === 'success' ? 8 : 0)
+          + (performance?.lastOutcome === 'neutral' && candidate.kind === 'safety' ? 2 : 0)
+          - (performance ? performance.failures * 15 : 0)
+          - (performance?.lastOutcome === 'failure' ? 20 : 0)
+        return {
+          ...candidate,
+          executable,
+          blocked,
+          score,
+        }
+      })
+      .filter(candidate => candidate.executable && !candidate.blocked)
+      .sort((left, right) => (right.priority - left.priority) || (right.score - left.score))[0]
+
+    if (!selectedCandidate)
+      return null
+
+    const pattern = this.patternRuntime.get(selectedCandidate.patternId)
+    if (!pattern)
+      return null
+
+    return {
+      patternId: pattern.id,
+      code: pattern.code,
+      kind: selectedCandidate.kind,
+    }
+  }
+
+  private isImmediateLogSearchDeadEnd(mission: null | {
+    templatePatternId: string | null
+    nextStepId?: string | null
+    lastFailureReason?: string | null
+  }): boolean {
+    if (!mission)
+      return false
+
+    const isLogCollectionStep = mission.nextStepId === 'collect_logs'
+      || mission.templatePatternId === 'resource.collect_logs_local_scan'
+    if (!isLogCollectionStep)
+      return false
+
+    const lastFailure = mission.lastFailureReason?.toLowerCase() ?? ''
+    if (lastFailure.includes('failed to collect any')
+      || lastFailure.includes('no block found')
+      || lastFailure.includes('no more')
+    ) {
+      return true
+    }
+
+    if (!lastFailure.includes('gotocoordinate'))
+      return false
+
+    return lastFailure.includes('no path')
+      || lastFailure.includes('nopath')
+      || lastFailure.includes('timeout')
+      || lastFailure.includes('stagnation')
+  }
+
+  private canUseDeterministicTemplate(
+    patternId: string,
+    bot: MineflayerWithAgents | undefined,
+    base: {
+      anchor?: null | { x: number, y: number, z: number }
+      hasBed: boolean
+      hasChest: boolean
+      hasFurnace: boolean
+      isReady?: boolean
+    },
+    survival?: {
+      mode?: string
+      timePhase?: string
+      nearbyHostiles?: number
+    },
+  ): boolean {
+    const items = bot?.bot?.inventory?.items?.() ?? []
+    const hasItem = (predicate: (name: string) => boolean) => items.some(item => predicate(item?.name ?? ''))
+    const countItems = (predicate: (name: string) => boolean) =>
+      items
+        .filter(item => predicate(item?.name ?? ''))
+        .reduce((sum, item) => sum + (item?.count ?? 0), 0)
+    const logCount = countItems(name => name.endsWith('_log'))
+    const plankCount = countItems(name => name.endsWith('_planks'))
+    const cobblestoneCount = countItems(name => name === 'cobblestone' || name === 'cobbled_deepslate')
+
+    switch (patternId) {
+      case 'base.place_bed':
+        return !base.hasBed && hasItem(name => name.includes('bed'))
+      case 'base.place_furnace':
+        return !base.hasFurnace && hasItem(name => name === 'furnace')
+      case 'base.place_chest':
+        return !base.hasChest && hasItem(name => name === 'chest')
+      case 'base.basic_shelter_setup':
+        {
+          if (survival?.mode === 'shelter_recovery' && Boolean(base.anchor))
+            return true
+          const shelterPressure = survival?.timePhase === 'night' || (survival?.nearbyHostiles ?? 0) > 0
+          const hasShelterBlock = cobblestoneCount > 0 || plankCount > 0 || logCount > 0
+          const canCraftChest = !base.hasChest && (hasItem(name => name === 'chest') || plankCount >= 8 || logCount > 0)
+          const canCraftFurnace = !base.hasFurnace && (hasItem(name => name === 'furnace') || cobblestoneCount >= 8)
+          const canPlaceBed = !base.hasBed && hasItem(name => name.includes('bed'))
+          return canPlaceBed || canCraftFurnace || canCraftChest || (shelterPressure && hasShelterBlock)
+        }
+      default:
+        return true
+    }
+  }
+
   private toDebugReplActions(actions: Array<{
     action: ActionInstruction
     ok: boolean
@@ -813,6 +1127,22 @@ export class Brain {
     return JSON.parse(JSON.stringify(messages)) as Message[]
   }
 
+  private cloneDebugMessages(messages: Message[]): Array<{ role: string, content: string, reasoning?: string }> {
+    return messages.map((message) => {
+      const content = typeof message.content === 'string'
+        ? message.content
+        : JSON.stringify(message.content ?? '')
+
+      return {
+        role: message.role,
+        content,
+        ...(typeof (message as { reasoning?: unknown }).reasoning === 'string'
+          ? { reasoning: (message as { reasoning?: string }).reasoning }
+          : {}),
+      }
+    })
+  }
+
   /**
    * Re-emit the current conversation state with full context metadata.
    * Used by the debug dashboard's `request_conversation` handler on reconnect.
@@ -823,7 +1153,7 @@ export class Brain {
 
   private emitConversationUpdate(isProcessing: boolean, sessionBoundary?: boolean): void {
     this.debugService.emitConversationUpdate({
-      messages: this.cloneMessages(this.conversationHistory),
+      messages: this.cloneDebugMessages(this.conversationHistory),
       isProcessing,
       ...(sessionBoundary && { sessionBoundary }),
       activeContext: {
@@ -860,6 +1190,13 @@ export class Brain {
       actionQueue: this.getActionQueueSnapshot(),
       noActionBudget: this.getNoActionBudgetState(),
       errorBurstGuard: this.errorBurstGuardState ? { ...this.errorBurstGuardState } : null,
+      mission: this.missionManager.getMission(),
+      base: this.baseManager.getState(),
+      survival: this.survivalManager.getState(),
+      watchdog: this.missionManager.getWatchdog(),
+      safety: this.missionManager.getSafety(),
+      optimizer: this.missionManager.getOptimizer(),
+      strategy: this.missionManager.getStrategy(),
       setNoActionBudget: (value: number) => this.setNoActionFollowupBudget(value),
       getNoActionBudget: () => this.getNoActionBudgetState(),
       forgetConversation: () => this.forgetConversation(),
@@ -874,6 +1211,185 @@ export class Brain {
       return false
     const signal = event.payload as PerceptionSignal
     return signal.type === 'chat_message'
+  }
+
+  private getPlayerChatMessage(event: BotEvent): null | string {
+    if (!this.isPlayerChatEvent(event))
+      return null
+
+    const signal = event.payload as PerceptionSignal
+    const rawMessage = (signal.metadata as Record<string, unknown> | undefined)?.message
+    return typeof rawMessage === 'string' ? rawMessage : null
+  }
+
+  private isExplicitFollowRequestEvent(event: BotEvent): boolean {
+    const message = this.getPlayerChatMessage(event)?.toLowerCase()
+    if (!message)
+      return false
+
+    return [
+      /\bfollow me\b/,
+      /\bcome with me\b/,
+      /\bcome along\b/,
+      /\bstay with me\b/,
+      /\bshadow me\b/,
+      /\bwalk with me\b/,
+      /跟我/,
+      /跟着我/,
+      /跟随我/,
+      /陪我/,
+      /跟上/,
+    ].some(pattern => pattern.test(message))
+  }
+
+  private assertFollowIndependencePolicy(action: ActionInstruction, event: BotEvent): void {
+    if (action.tool !== 'followPlayer')
+      return
+
+    if (this.isExplicitFollowRequestEvent(event))
+      return
+
+    throw new Error('followPlayer is reserved for explicit player requests to follow; stay independent otherwise')
+  }
+
+  private isAutonomyTickEvent(event: BotEvent): boolean {
+    return event.type === 'system_alert'
+      && event.source.type === 'system'
+      && event.source.id === AUTONOMY_TICK_SOURCE_ID
+  }
+
+  private isDeterministicRecoveryEvent(event: BotEvent): boolean {
+    if (event.type !== 'perception')
+      return false
+
+    const signal = event.payload as PerceptionSignal
+    return signal.type === 'saliency_high'
+  }
+
+  private isExecutorFeedbackEvent(event: BotEvent): boolean {
+    return event.type === 'feedback'
+      && event.source.type === 'system'
+      && event.source.id === 'executor'
+  }
+
+  private clearGiveUpState(reason: 'player_chat' | 'autonomy_timeout'): void {
+    this.givenUp = false
+    this.giveUpReason = undefined
+    this.givenUpAt = null
+    this.appendLlmLog({
+      turnId: this.turnCounter,
+      kind: 'scheduler',
+      eventType: 'system_alert',
+      sourceType: 'system',
+      sourceId: 'brain:give_up',
+      tags: ['scheduler', 'give_up', 'cleared', reason],
+      text: `Cleared giveUp state (${reason})`,
+    })
+  }
+
+  private maybeRecoverFromGiveUpViaAutonomy(event: BotEvent): boolean {
+    if (!this.givenUp || !this.isAutonomyTickEvent(event))
+      return false
+
+    if (config.auto.giveUpRecoveryMs <= 0 || this.givenUpAt === null)
+      return false
+
+    const elapsedMs = Date.now() - this.givenUpAt
+    if (elapsedMs < config.auto.giveUpRecoveryMs)
+      return false
+
+    const payload = (event.payload ?? {}) as Record<string, unknown>
+    payload.reason = 'autonomy_recovery_tick'
+    payload.recoveryAfterMs = elapsedMs
+    if (typeof this.giveUpReason === 'string')
+      payload.giveUpReason = this.giveUpReason
+    event.payload = payload
+
+    this.clearGiveUpState('autonomy_timeout')
+    return true
+  }
+
+  private suppressAutonomyTick(reason: string, metadata?: Record<string, unknown>): boolean {
+    this.deps.logger.withFields({
+      reason,
+      ...(metadata ? { metadata } : {}),
+    }).log('Brain: autonomy tick suppressed')
+    this.appendLlmLog({
+      turnId: this.turnCounter,
+      kind: 'scheduler',
+      eventType: 'system_alert',
+      sourceType: 'system',
+      sourceId: AUTONOMY_TICK_SOURCE_ID,
+      tags: ['scheduler', 'autonomy', 'suppressed', reason],
+      text: `Suppressed autonomy tick: ${reason}`,
+      ...(metadata ? { metadata } : {}),
+    })
+    return true
+  }
+
+  private shouldSuppressAutonomyTick(event: BotEvent, bot: MineflayerWithAgents): boolean {
+    if (!this.isAutonomyTickEvent(event))
+      return false
+
+    const runtimeReadyFlag = typeof (bot as { ready?: unknown }).ready === 'boolean'
+    if (runtimeReadyFlag && !bot.bot?.entity?.position) {
+      return this.suppressAutonomyTick('disconnected', {
+        eventSource: event.source.id,
+        ready: (bot as { ready?: boolean }).ready ?? null,
+      })
+    }
+
+    const now = Date.now()
+    const actionQueue = this.getActionQueueSnapshot()
+    if (actionQueue.executing) {
+      return this.suppressAutonomyTick('control_action_executing', {
+        executingTool: actionQueue.executing.tool,
+        startedAt: actionQueue.executing.startedAt ?? null,
+        queueCounts: actionQueue.counts,
+      })
+    }
+
+    if (actionQueue.counts.pending > 0) {
+      return this.suppressAutonomyTick('control_action_pending', {
+        queueCounts: actionQueue.counts,
+      })
+    }
+
+    if (actionQueue.counts.total >= config.auto.maxActionsPerCycle) {
+      return this.suppressAutonomyTick('action_queue_busy', {
+        queueCounts: actionQueue.counts,
+        queueLimit: config.auto.maxActionsPerCycle,
+      })
+    }
+
+    if (this.queue.length > 0) {
+      return this.suppressAutonomyTick('event_queue_busy', {
+        pendingEvents: this.queue.length,
+      })
+    }
+
+    if (config.auto.cooldownMs > 0 && this.lastPlayerChatAt > 0) {
+      const sincePlayerChatMs = now - this.lastPlayerChatAt
+      if (sincePlayerChatMs < config.auto.cooldownMs) {
+        return this.suppressAutonomyTick('recent_player_chat', {
+          sincePlayerChatMs,
+          cooldownMs: config.auto.cooldownMs,
+        })
+      }
+    }
+
+    if (config.auto.cooldownMs > 0 && this.lastAutonomyTurnAt > 0) {
+      const sinceLastAutonomyMs = now - this.lastAutonomyTurnAt
+      if (sinceLastAutonomyMs < config.auto.cooldownMs) {
+        return this.suppressAutonomyTick('autonomy_cooldown', {
+          sinceLastAutonomyMs,
+          cooldownMs: config.auto.cooldownMs,
+        })
+      }
+    }
+
+    this.lastAutonomyTurnAt = now
+    return false
   }
 
   private getNoActionBudgetState(): NoActionBudgetState {
@@ -976,6 +1492,222 @@ export class Brain {
     return `${entry.kind}: ${truncateForPrompt(entry.text, 140)}`
   }
 
+  private emitAutonomyDiagnosis(
+    turnId: number,
+    event: BotEvent,
+    mission: ReturnType<MissionManager['getMission']>,
+    watchdog: ReturnType<MissionManager['getWatchdog']>,
+    safety: ReturnType<MissionManager['getSafety']>,
+    optimizer: ReturnType<MissionManager['getOptimizer']>,
+    strategy: ReturnType<MissionManager['getStrategy']>,
+    base: ReturnType<BaseManager['getState']>,
+    survival: ReturnType<SurvivalManager['getState']>,
+  ): void {
+    if (!mission)
+      return
+
+    const decision = this.diagnosisManager.observe({
+      event,
+      mission,
+      watchdog,
+      safety,
+      optimizer,
+      strategy,
+      base,
+      survival,
+      actionQueue: this.getActionQueueSnapshot(),
+    })
+    if (!decision)
+      return
+
+    const { diagnosis, shouldReflectWithLlm } = decision
+    this.deps.logger.withFields({
+      trigger: diagnosis.trigger,
+      severity: diagnosis.severity,
+      rootCause: diagnosis.rootCause,
+      summary: diagnosis.summary,
+      evidence: diagnosis.evidence,
+      recommendations: diagnosis.recommendations,
+      suggestedTemplate: diagnosis.suggestedTemplate,
+    }).log('Brain: autonomy diagnosis')
+    this.appendLlmLog({
+      turnId,
+      kind: 'scheduler',
+      eventType: event.type,
+      sourceType: event.source.type,
+      sourceId: 'autonomy:diagnosis',
+      tags: ['scheduler', 'autonomy', 'diagnosis', diagnosis.rootCause, diagnosis.severity],
+      text: `${diagnosis.rootCause}: ${truncateForPrompt(diagnosis.summary, 220)}`,
+      metadata: {
+        trigger: diagnosis.trigger,
+        evidence: diagnosis.evidence,
+        recommendations: diagnosis.recommendations,
+        suggestedTemplate: diagnosis.suggestedTemplate,
+      },
+    })
+    this.learningJournal.record({
+      type: 'diagnosis',
+      at: Date.now(),
+      turnId,
+      trigger: diagnosis.trigger,
+      severity: diagnosis.severity,
+      rootCause: diagnosis.rootCause,
+      summary: diagnosis.summary,
+      suggestedTemplate: diagnosis.suggestedTemplate,
+      missionStep: mission.nextStepId,
+      missionTemplate: mission.templatePatternId,
+      survivalMode: survival.mode,
+      safetyStatus: safety.status,
+      watchdogStatus: watchdog.status,
+      rewardTotal: optimizer.telemetry.reward.total,
+      strategyId: strategy.active.id,
+      strategyVersion: strategy.active.version,
+      selectedExperimentId: strategy.selectedExperiment?.id ?? null,
+    })
+
+    if (!shouldReflectWithLlm || this.isAutonomyDiagnosisReflectionRunning)
+      return
+
+    void this.runAutonomyDiagnosisReflection(turnId, diagnosis, {
+      mission,
+      watchdog,
+      safety,
+      optimizer,
+      strategy,
+      base,
+      survival,
+      actionQueue: this.getActionQueueSnapshot(),
+    })
+  }
+
+  private async runAutonomyDiagnosisReflection(
+    turnId: number,
+    diagnosis: {
+      trigger: 'autonomy_tick' | 'autonomy_recovery_tick'
+      severity: 'critical' | 'high' | 'medium' | 'low'
+      rootCause: string
+      summary: string
+      evidence: string[]
+      recommendations: string[]
+      suggestedTemplate: string | null
+      signature: string
+    },
+    context: {
+      mission: NonNullable<ReturnType<MissionManager['getMission']>>
+      watchdog: ReturnType<MissionManager['getWatchdog']>
+      safety: ReturnType<MissionManager['getSafety']>
+      optimizer: ReturnType<MissionManager['getOptimizer']>
+      strategy: ReturnType<MissionManager['getStrategy']>
+      base: ReturnType<BaseManager['getState']>
+      survival: ReturnType<SurvivalManager['getState']>
+      actionQueue: ActionQueueSnapshot
+    },
+  ): Promise<void> {
+    if (!config.openai.apiKey || !config.openai.model)
+      return
+
+    this.isAutonomyDiagnosisReflectionRunning = true
+    try {
+      const messages: Message[] = [
+        {
+          role: 'system',
+          content: 'You diagnose an autonomous Minecraft bot. Reply in compact plain text with exactly three lines: root_cause=..., leverage=..., next_policy=....',
+        },
+        {
+          role: 'user',
+          content: JSON.stringify({
+            diagnosis,
+            mission: {
+              stage: context.mission.stage,
+              nextStepId: context.mission.nextStepId,
+              reason: context.mission.reason,
+              lastFailureReason: context.mission.lastFailureReason,
+            },
+            watchdog: {
+              status: context.watchdog.status,
+              reason: context.watchdog.reason,
+            },
+            safety: {
+              status: context.safety.status,
+              health: context.safety.health,
+              food: context.safety.food,
+              reason: context.safety.reason,
+            },
+            survival: {
+              mode: context.survival.mode,
+              recoveryPhase: context.survival.recoveryPhase,
+              reason: context.survival.reason,
+            },
+            optimizer: {
+              reward: context.optimizer.telemetry.reward.total,
+              topFailure: context.optimizer.failures[0] ?? null,
+              nextTask: context.optimizer.nextTask ?? null,
+            },
+            actionQueue: context.actionQueue,
+          }),
+        },
+      ]
+
+      const result = await this.deps.llmAgent.callLLM({
+        messages,
+        reasoning: { effort: 'low' },
+      })
+      const reflection = truncateForPrompt(result.text?.trim() || 'empty diagnosis response', 320)
+      this.diagnosisManager.noteReflection()
+      this.deps.logger.withFields({
+        trigger: diagnosis.trigger,
+        rootCause: diagnosis.rootCause,
+        reflection,
+      }).log('Brain: autonomy llm diagnosis')
+      this.learningJournal.record({
+        type: 'diagnosis_reflection',
+        at: Date.now(),
+        turnId,
+        trigger: diagnosis.trigger,
+        rootCause: diagnosis.rootCause,
+        reflection,
+        model: config.openai.model,
+      })
+      this.appendLlmLog({
+        turnId,
+        kind: 'llm_attempt',
+        eventType: 'system_alert',
+        sourceType: 'system',
+        sourceId: 'autonomy:diagnosis',
+        tags: ['llm', 'autonomy', 'diagnosis', 'reflection'],
+        text: reflection,
+        metadata: {
+          signature: diagnosis.signature,
+          usage: result.usage,
+        },
+      })
+    }
+    catch (err) {
+      this.learningJournal.record({
+        type: 'diagnosis_reflection_error',
+        at: Date.now(),
+        turnId,
+        trigger: diagnosis.trigger,
+        rootCause: diagnosis.rootCause,
+        error: toErrorMessage(err),
+        model: config.openai.model,
+      })
+      this.appendLlmLog({
+        turnId,
+        kind: 'scheduler',
+        eventType: 'system_alert',
+        sourceType: 'system',
+        sourceId: 'autonomy:diagnosis',
+        tags: ['scheduler', 'autonomy', 'diagnosis', 'llm_error'],
+        text: truncateForPrompt(`Diagnosis reflection failed: ${toErrorMessage(err)}`, 260),
+      })
+      this.deps.logger.withError(err as Error).warn('Brain: autonomy diagnosis reflection failed')
+    }
+    finally {
+      this.isAutonomyDiagnosisReflectionRunning = false
+    }
+  }
+
   private collectRecentErrorTurns(windowTurns = ERROR_BURST_WINDOW_TURNS): {
     recentTurnIds: number[]
     errorTurnIds: number[]
@@ -1026,6 +1758,31 @@ export class Brain {
     }
   }
 
+  private shouldSuppressErrorBurstGuardForRecoverableLogSearch(
+    errorSummaries: string[],
+    mission: ReturnType<MissionManager['getMission']>,
+  ): boolean {
+    if (!mission)
+      return false
+
+    const isCollectLogsMission = mission.nextStepId === 'collect_logs'
+      || mission.templatePatternId === 'resource.collect_logs_local_scan'
+    if (!isCollectLogsMission)
+      return false
+
+    const recoverableNavigationErrors = errorSummaries.filter((summary) => {
+      const normalized = summary.toLowerCase()
+      if (!normalized.includes('gotocoordinate'))
+        return false
+      return normalized.includes('reason=nopath')
+        || normalized.includes('no path')
+        || normalized.includes('reason=stagnation')
+        || normalized.includes('stagnation')
+    })
+
+    return recoverableNavigationErrors.length >= ERROR_BURST_THRESHOLD
+  }
+
   private maybeActivateErrorBurstGuard(
     bot: MineflayerWithAgents,
     event: BotEvent,
@@ -1040,6 +1797,23 @@ export class Brain {
     const { recentTurnIds, errorTurnIds, summaries } = this.collectRecentErrorTurns(ERROR_BURST_WINDOW_TURNS)
     if (errorTurnIds.length < ERROR_BURST_THRESHOLD)
       return
+
+    if (this.shouldSuppressErrorBurstGuardForRecoverableLogSearch(summaries, this.missionManager.getMission())) {
+      this.appendLlmLog({
+        turnId,
+        kind: 'scheduler',
+        eventType: event.type,
+        sourceType: event.source.type,
+        sourceId: ERROR_BURST_GUARD_SOURCE_ID,
+        tags: ['scheduler', 'error_burst', 'suppressed', 'recoverable_log_search'],
+        text: 'Suppressed error burst guard for recoverable collect_logs navigation failures',
+        metadata: {
+          errorTurnIds,
+          recentErrorSummary: summaries.slice(0, ERROR_BURST_WINDOW_TURNS),
+        },
+      })
+      return
+    }
 
     const recentErrorSummary = summaries.slice(0, ERROR_BURST_WINDOW_TURNS)
     this.errorBurstGuardState = {
@@ -1317,6 +2091,34 @@ export class Brain {
     try {
       while (this.pendingControlActions.length > 0) {
         const entry = this.pendingControlActions.shift()!
+        const runtimeReadyFlag = typeof (bot as { ready?: unknown }).ready === 'boolean'
+        if (runtimeReadyFlag && !bot.bot?.entity?.position) {
+          entry.state = 'cancelled'
+          entry.error = 'Cancelled due to disconnect'
+          entry.finishedAt = Date.now()
+          this.pushRecentControlAction(entry)
+
+          const clearedCount = this.clearPendingControlActions('cancelled')
+
+          this.appendLlmLog({
+            turnId: entry.sourceTurnId,
+            kind: 'scheduler',
+            eventType: 'feedback',
+            sourceType: 'system',
+            sourceId: 'brain:action_queue',
+            tags: ['scheduler', 'action_queue', 'cancelled', 'disconnected', entry.action.tool],
+            text: `Control action #${entry.id} cancelled: ${entry.action.tool}`,
+            metadata: {
+              actionId: entry.id,
+              reason: 'disconnected',
+              clearedPendingCount: clearedCount,
+            },
+          })
+
+          this.activeControlAction = null
+          this.touchActionQueue()
+          continue
+        }
         entry.state = 'executing'
         entry.startedAt = Date.now()
         this.activeControlAction = entry
@@ -1344,6 +2146,37 @@ export class Brain {
 
         try {
           const result = await this.deps.taskExecutor.executeActionWithResult(entry.action, cancellationToken)
+          const explicitFailure = getExplicitActionFailure(result)
+          if (explicitFailure?.reason === 'interrupted') {
+            entry.state = 'cancelled'
+            entry.error = explicitFailure.message ?? 'Interrupted'
+            entry.finishedAt = Date.now()
+            this.pushRecentControlAction(entry)
+
+            this.appendLlmLog({
+              turnId: entry.sourceTurnId,
+              kind: 'scheduler',
+              eventType: 'feedback',
+              sourceType: 'system',
+              sourceId: 'brain:action_queue',
+              tags: ['scheduler', 'action_queue', 'cancelled', entry.action.tool],
+              text: `Control action #${entry.id} cancelled: ${entry.action.tool}`,
+              metadata: {
+                actionId: entry.id,
+                reason: 'interrupted',
+              },
+            })
+
+            this.activeControlAction = null
+            this.touchActionQueue()
+            continue
+          }
+          if (explicitFailure) {
+            const detail = explicitFailure.message ?? explicitFailure.reason ?? 'Action reported ok=false'
+            const reasonSuffix = explicitFailure.reason ? ` [reason=${explicitFailure.reason}]` : ''
+            throw new Error(`${detail}${reasonSuffix}`)
+          }
+
           const cancelledByStop = cancellationToken.isCancelled || this.stopCancelledControlActionIds.has(entry.id)
           if (cancelledByStop) {
             entry.state = 'cancelled'
@@ -1777,14 +2610,105 @@ export class Brain {
     this.resumeFromGiveUpIfNeeded(event)
     if (this.shouldSuppressDuringGiveUp(event))
       return
-    if (this.isPlayerChatEvent(event))
+    if (this.isPlayerChatEvent(event)) {
+      this.lastPlayerChatAt = event.timestamp
       this.resetNoActionFollowupBudget('player_chat')
+    }
+    if (this.shouldSuppressAutonomyTick(event, bot))
+      return
+    if (this.isAutonomyTickEvent(event))
+      this.deps.reflexManager.clearFollowTarget()
 
     const turnId = ++this.turnCounter
     this.maybeActivateErrorBurstGuard(bot, event, turnId)
 
     // 0. Build Context View
     const snapshot = this.deps.reflexManager.getContextSnapshot()
+    let missionContext = this.missionManager.refresh(bot, this.getActionQueueSnapshot(), event)
+    let baseState = this.baseManager.refresh(bot, missionContext.safety)
+    let survivalState = this.survivalManager.refresh(
+      bot,
+      missionContext.mission,
+      missionContext.watchdog,
+      missionContext.safety,
+      missionContext.optimizer ?? this.missionManager.getOptimizer(),
+      missionContext.strategy ?? this.missionManager.getStrategy(),
+      baseState,
+    )
+    this.emitAutonomyDiagnosis(
+      turnId,
+      event,
+      missionContext.mission,
+      missionContext.watchdog,
+      missionContext.safety,
+      missionContext.optimizer ?? this.missionManager.getOptimizer(),
+      missionContext.strategy ?? this.missionManager.getStrategy(),
+      baseState,
+      survivalState,
+    )
+    const useDeterministicContinuation = this.isExecutorFeedbackEvent(event) && this.pendingDeterministicExecutorFeedback
+    if (useDeterministicContinuation)
+      this.pendingDeterministicExecutorFeedback = false
+
+    const shouldUseDeterministicTemplate = this.isAutonomyTickEvent(event)
+      || this.isDeterministicRecoveryEvent(event)
+      || useDeterministicContinuation
+
+    if (shouldUseDeterministicTemplate && (missionContext.watchdog.shouldInterrupt || missionContext.safety.shouldInterrupt)) {
+      await this.executeStopAction(bot, turnId)
+      missionContext = this.missionManager.refresh(bot, this.getActionQueueSnapshot(), event)
+      baseState = this.baseManager.refresh(bot, missionContext.safety)
+      survivalState = this.survivalManager.refresh(
+        bot,
+        missionContext.mission,
+        missionContext.watchdog,
+        missionContext.safety,
+        missionContext.optimizer ?? this.missionManager.getOptimizer(),
+        missionContext.strategy ?? this.missionManager.getStrategy(),
+        baseState,
+      )
+    }
+    const deterministicTemplate = shouldUseDeterministicTemplate
+      ? this.getDeterministicAutonomyTemplate({
+          bot,
+          ...missionContext,
+          base: baseState,
+          survival: survivalState,
+        })
+      : null
+    if (shouldUseDeterministicTemplate) {
+      this.deps.logger.withFields({
+        eventType: event.type,
+        eventSource: event.source.id,
+        missionStep: missionContext.mission.nextStepId,
+        missionTemplate: missionContext.mission.templatePatternId,
+        survivalMode: survivalState.mode,
+        survivalTemplates: survivalState.suggestedTemplates,
+        selectedTemplate: deterministicTemplate?.patternId ?? null,
+        safetyStatus: missionContext.safety.status,
+        watchdogStatus: missionContext.watchdog.status,
+      }).log('Brain: autonomy template decision')
+    }
+    if (shouldUseDeterministicTemplate && (missionContext.safety.shouldPauseAutonomy || survivalState.shouldPauseAutonomy) && !deterministicTemplate) {
+      this.deps.logger.withFields({
+        safety: missionContext.safety,
+        survival: survivalState,
+      }).log('Brain: autonomy tick paused because no deterministic recovery template was available')
+      this.appendLlmLog({
+        turnId,
+        kind: 'scheduler',
+        eventType: event.type,
+        sourceType: event.source.type,
+        sourceId: event.source.id,
+        tags: ['scheduler', 'autonomy', 'suppressed', 'safety'],
+        text: `Suppressed autonomy tick due to survival state: ${survivalState.reason}`,
+        metadata: {
+          safety: missionContext.safety,
+          survival: survivalState,
+        },
+      })
+      return
+    }
     const view = buildConsciousContextView(snapshot)
     const contextView = `[PERCEPTION] Self: ${view.selfSummary}\nEnvironment: ${view.environmentSummary}`
 
@@ -1827,7 +2751,7 @@ export class Brain {
     })
 
     this.debugService.emitConversationUpdate({
-      messages: this.cloneMessages([
+      messages: this.cloneDebugMessages([
         ...this.conversationHistory,
         { role: 'user', content: userMessage },
       ]),
@@ -1839,8 +2763,23 @@ export class Brain {
     let result: string | null = null
     let capturedReasoning: string | undefined
     let lastError: unknown
+    let usedDeterministicTemplate = false
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (shouldUseDeterministicTemplate && deterministicTemplate) {
+      usedDeterministicTemplate = true
+      result = deterministicTemplate.code
+      this.appendLlmLog({
+        turnId,
+        kind: 'scheduler',
+        eventType: event.type,
+        sourceType: event.source.type,
+        sourceId: event.source.id,
+        tags: ['scheduler', 'autonomy', 'template', deterministicTemplate.kind, deterministicTemplate.patternId],
+        text: `Using deterministic autonomy template: ${deterministicTemplate.patternId}`,
+      })
+    }
+
+    for (let attempt = 1; attempt <= maxAttempts && !result; attempt++) {
       // Check pause at start of each retry attempt
       if (this.paused) {
         this.appendLlmLog({
@@ -2050,6 +2989,7 @@ export class Brain {
       this.conversationHistory.push({
         role: 'assistant',
         content: result,
+        ...(usedDeterministicTemplate ? { reasoning: 'deterministic_autonomy_template' } : {}),
         ...(capturedReasoning && { reasoning: capturedReasoning }),
       } as Message)
 
@@ -2075,6 +3015,7 @@ export class Brain {
         this.deps.taskExecutor.getAvailableActions(),
         this.createRuntimeGlobals(event, snapshot as unknown as Record<string, unknown>, bot),
         async (action: ActionInstruction) => {
+          this.assertFollowIndependencePolicy(action, event)
           const actionDef = actionDefs.get(action.tool)
           if (action.tool === 'stop') {
             return this.executeStopAction(bot, turnId)
@@ -2124,6 +3065,35 @@ export class Brain {
           logs: runResult.logs.slice(-5),
         },
       })
+      if (usedDeterministicTemplate && deterministicTemplate) {
+        const rewardTotal = missionContext.optimizer?.telemetry.reward.total
+          ?? this.missionManager.getOptimizer().telemetry.reward.total
+        const hasActionFailure = runResult.actions.some(item => !item.ok)
+        const onlySkips = runResult.actions.length === 0 || runResult.actions.every(item => item.action.tool === 'skip')
+        const hasExecutableAction = runResult.actions.some(item => item.action.tool !== 'skip')
+        const outcome = hasActionFailure
+          ? 'failure'
+          : onlySkips
+            ? 'neutral'
+            : 'success'
+        const detail = hasActionFailure
+          ? runResult.actions.filter(item => !item.ok).map(item => `${item.action.tool}: ${item.error ?? 'unknown error'}`).join(' | ')
+          : onlySkips
+            ? `actions=${runResult.actions.length}; return=${runResult.returnValue ?? 'undefined'}`
+            : runResult.actions.map(item => item.action.tool).join(', ')
+        this.missionManager.noteTemplateExecution(deterministicTemplate.patternId, outcome, detail)
+        this.learningJournal.record({
+          type: 'template_execution',
+          at: Date.now(),
+          turnId,
+          patternId: deterministicTemplate.patternId,
+          outcome,
+          detail,
+          missionStep: missionContext.mission.nextStepId,
+          rewardTotal,
+        })
+        this.pendingDeterministicExecutorFeedback = hasExecutableAction
+      }
       this.updateErrorBurstGuardCompletion(
         turnId,
         runResult.actions.map(item => ({
@@ -2143,8 +3113,29 @@ export class Brain {
           durationMs: 0,
           timestamp: Date.now(),
         })
-        if (runResult.actions.length === 0) {
+        if (runResult.actions.length === 0 && !usedDeterministicTemplate) {
           this.queueNoActionFollowup(bot, event, turnId, runResult.returnValue, runResult.logs)
+        }
+        else if (runResult.actions.length === 0 && usedDeterministicTemplate) {
+          this.deps.logger.withFields({
+            patternId: deterministicTemplate?.patternId ?? null,
+            returnValue: runResult.returnValue,
+            logs: runResult.logs.slice(-3),
+          }).log('Brain: deterministic autonomy template produced no executable action')
+          this.appendLlmLog({
+            turnId,
+            kind: 'scheduler',
+            eventType: event.type,
+            sourceType: event.source.type,
+            sourceId: event.source.id,
+            tags: ['scheduler', 'autonomy', 'template', 'no_action_suppressed'],
+            text: 'Suppressed no-action follow-up for deterministic autonomy template',
+            metadata: {
+              patternId: deterministicTemplate?.patternId ?? null,
+              returnValue: runResult.returnValue,
+              logs: runResult.logs.slice(-5),
+            },
+          })
         }
         this.deps.logger.log('INFO', 'Brain: Skipping turn (observing)')
         this.emitConversationUpdate(false)
@@ -2174,6 +3165,21 @@ export class Brain {
       this.emitConversationUpdate(false)
     }
     catch (err) {
+      if (usedDeterministicTemplate && deterministicTemplate) {
+        const rewardTotal = missionContext.optimizer?.telemetry.reward.total
+          ?? this.missionManager.getOptimizer().telemetry.reward.total
+        this.missionManager.noteTemplateExecution(deterministicTemplate.patternId, 'failure', toErrorMessage(err))
+        this.learningJournal.record({
+          type: 'template_execution',
+          at: Date.now(),
+          turnId,
+          patternId: deterministicTemplate.patternId,
+          outcome: 'failure',
+          detail: toErrorMessage(err),
+          missionStep: missionContext.mission.nextStepId,
+          rewardTotal,
+        })
+      }
       this.deps.logger.withError(err).error('Brain: Failed to execute decision')
       this.appendLlmLog({
         turnId,
@@ -2224,7 +3230,7 @@ export class Brain {
       const p = event.payload as any
       const tool = p.action?.tool || 'unknown'
       if (p.status === 'success') {
-        const resultText = typeof p.result === 'string' ? p.result : JSON.stringify(p.result)
+        const resultText = typeof p.result === 'string' ? p.result : stringifyForLog(p.result)
         parts.push(`[FEEDBACK] ${tool}: Success. ${truncateForPrompt(resultText, 200)}`)
       }
       else {
@@ -2233,6 +3239,25 @@ export class Brain {
     }
     else {
       parts.push(`[EVENT] ${event.type}: ${JSON.stringify(event.payload)}`)
+    }
+
+    if (this.isAutonomyTickEvent(event)) {
+      const payload = (event.payload ?? {}) as {
+        reason?: string
+        mode?: string
+        maxActionsPerCycle?: number
+        recoveryAfterMs?: number
+        giveUpReason?: string
+      }
+      const mode = typeof payload.mode === 'string' ? payload.mode : config.auto.mode
+      const maxActionsPerCycle = typeof payload.maxActionsPerCycle === 'number'
+        ? payload.maxActionsPerCycle
+        : config.auto.maxActionsPerCycle
+      parts.push(`[AUTONOMY] Scheduled self-directed tick. mode=${mode}; maxActionsPerCycle=${maxActionsPerCycle}; policy=low-risk-only`)
+      if (payload.reason === 'autonomy_recovery_tick') {
+        parts.push(`[AUTONOMY_RECOVERY] Previous giveUp timed out after ${payload.recoveryAfterMs ?? config.auto.giveUpRecoveryMs}ms. Resume with a conservative recovery step instead of waiting for player input. previousReason=${payload.giveUpReason ?? 'unknown'}`)
+      }
+      parts.push('[AUTONOMY_RULE] Prioritize safe maintenance tasks (survival, inventory cleanup, nearby low-risk gathering). If uncertain or risky, call await skip().')
     }
 
     // 2. Perception Snapshot Diff
@@ -2273,6 +3298,87 @@ export class Brain {
       ? `${queueSnapshot.executing.tool}#${queueSnapshot.executing.id}`
       : 'none'
     parts.push(`[ACTION_QUEUE] executing=${runningLabel}; pending=${queueSnapshot.counts.pending}; total=${queueSnapshot.counts.total}/${queueSnapshot.capacity.total}`)
+    const mission = this.missionManager.getMission()
+    if (mission) {
+      parts.push(`[MISSION] stage=${mission.stage}; objective=${mission.objective}; nextStep=${mission.nextStepId}; detail=${mission.nextStep}; reason=${mission.reason}; lastProgress=${Date.now() - mission.lastProgressAt}ms ago via ${mission.lastProgressReason}`)
+      if (mission.templatePatternId) {
+        parts.push(`[MISSION] templatePatternId=${mission.templatePatternId}; instruction=Use patterns.get(mission.templatePatternId) and follow it closely on autonomy ticks.`)
+      }
+      if (mission.lastFailureReason) {
+        parts.push(`[MISSION] lastFailure=${truncateForPrompt(mission.lastFailureReason, 180)}`)
+      }
+      if (mission.blockers.length > 0) {
+        parts.push(`[MISSION] blockers=${mission.blockers.map(item => truncateForPrompt(item, 120)).join(' | ')}`)
+      }
+      if (mission.suggestedActions.length > 0) {
+        const suggestedActions = mission.suggestedActions
+          .map(action => `${action.tool}:${truncateForPrompt(action.reason, 80)}`)
+          .join(' | ')
+        parts.push(`[MISSION] suggestedActions=${suggestedActions}`)
+      }
+      parts.push(`[MISSION] recoveryHint=${truncateForPrompt(mission.recoveryHint, 220)}`)
+    }
+    const base = this.baseManager.getState()
+    parts.push(`[BASE] ready=${base.isReady}; near=${base.isNearBase}; hasBed=${base.hasBed}; hasChest=${base.hasChest}; hasFurnace=${base.hasFurnace}; distance=${base.distanceToBase ?? 'unknown'}; reason=${truncateForPrompt(base.reason, 180)}`)
+    if (base.anchor) {
+      parts.push(`[BASE] anchor=${base.anchor.x},${base.anchor.y},${base.anchor.z}`)
+    }
+    const survival = this.survivalManager.getState()
+    parts.push(`[SURVIVAL] mode=${survival.mode}; recoveryPhase=${survival.recoveryPhase}; priority=${survival.priority}; timePhase=${survival.timePhase}; hostiles=${survival.nearbyHostiles}; pauseMission=${survival.shouldPauseMission}; returnBase=${survival.shouldReturnBase}; reason=${truncateForPrompt(survival.reason, 180)}`)
+    if (survival.deathPoint) {
+      parts.push(`[SURVIVAL] deathPoint=${survival.deathPoint.x},${survival.deathPoint.y},${survival.deathPoint.z}; age=${survival.deathPointAgeMs ?? 'unknown'}ms`)
+    }
+    if (survival.suggestedTemplates.length > 0) {
+      parts.push(`[SURVIVAL] templates=${survival.suggestedTemplates.join(' | ')}`)
+    }
+    const watchdog = this.missionManager.getWatchdog()
+    parts.push(`[WATCHDOG] status=${watchdog.status}; idleForMs=${watchdog.idleForMs}; queueStalled=${watchdog.queueStalled}; reason=${watchdog.reason}`)
+    const safety = this.missionManager.getSafety()
+    parts.push(`[SAFETY] status=${safety.status}; health=${safety.health}; food=${safety.food}; recentDeaths=${safety.recentDeaths}; deathLoop=${safety.deathLoopSuspected}; reason=${safety.reason}`)
+    if (safety.suggestedActions.length > 0) {
+      const safetyActions = safety.suggestedActions
+        .map(action => `${action.tool}:${truncateForPrompt(action.reason, 80)}`)
+        .join(' | ')
+      parts.push(`[SAFETY] suggestedActions=${safetyActions}`)
+    }
+    const optimizer = this.missionManager.getOptimizer()
+    parts.push(`[OPTIMIZER] reward=${optimizer.telemetry.reward.total}; recentTicks=${optimizer.telemetry.recent.autonomyTicks}; recentFailures=${optimizer.telemetry.recent.actionFailures}; recentDeaths=${optimizer.telemetry.recent.deaths}; summary=${truncateForPrompt(optimizer.summary, 220)}`)
+    if (optimizer.failures.length > 0) {
+      const failures = optimizer.failures
+        .slice(0, 3)
+        .map(failure => `${failure.id}:${failure.priority}:${failure.occurrences}`)
+        .join(' | ')
+      parts.push(`[OPTIMIZER] failures=${failures}`)
+    }
+    if (optimizer.strategies.length > 0) {
+      const strategies = optimizer.strategies
+        .slice(0, 2)
+        .map(strategy => `${strategy.id}:${strategy.priority}:${truncateForPrompt(strategy.expectedImpact, 80)}`)
+        .join(' | ')
+      parts.push(`[OPTIMIZER] strategies=${strategies}`)
+    }
+    if (optimizer.nextTask) {
+      parts.push(`[OPTIMIZER] nextTask=${optimizer.nextTask.title}; focus=${optimizer.nextTask.focusArea}; basedOn=${optimizer.nextTask.basedOn}; objective=${truncateForPrompt(optimizer.nextTask.objective, 200)}`)
+    }
+    if (optimizer.templates.length > 0) {
+      const templates = optimizer.templates
+        .slice(0, 2)
+        .map(template => `${template.patternId}:${template.lastOutcome}:runs=${template.runs}:sr=${template.successRate}`)
+        .join(' | ')
+      parts.push(`[OPTIMIZER] templates=${templates}`)
+    }
+    const strategy = this.missionManager.getStrategy()
+    parts.push(`[STRATEGY] active=${strategy.active.id}; version=${strategy.active.version}; foodBuffer=${strategy.active.mission.foodBufferTarget}; lowHealth=${strategy.active.survival.lowHealthThreshold}; watchdog=${strategy.active.navigation.watchdogStuckMsOverride ?? 'default'}; summary=${truncateForPrompt(strategy.active.label, 120)}`)
+    if (strategy.selectedExperiment) {
+      parts.push(`[STRATEGY] selectedExperiment=${strategy.selectedExperiment.id}; accepted=${strategy.selectedExperiment.accepted}; scoreDelta=${strategy.selectedExperiment.scoreDelta}; basedOn=${strategy.selectedExperiment.basedOn}`)
+    }
+    if (strategy.candidates.length > 0) {
+      const candidates = strategy.candidates
+        .slice(0, 2)
+        .map(candidate => `${candidate.id}:${candidate.accepted ? 'accept' : 'hold'}:${candidate.scoreDelta}`)
+        .join(' | ')
+      parts.push(`[STRATEGY] candidates=${candidates}`)
+    }
     const noActionBudget = this.getNoActionBudgetState()
     parts.push(`[NO_ACTION_BUDGET] remaining=${noActionBudget.remaining}; default=${noActionBudget.default}; max=${noActionBudget.max}; stagnation=${this.noActionFollowupStagnationCount}/${NO_ACTION_STAGNATION_REPEAT_LIMIT}`)
     // Only include [ERROR_BURST] line when the guard is actually active
@@ -2302,6 +3408,9 @@ export class Brain {
     if (event.source.type === 'system' && event.source.id === ERROR_BURST_GUARD_SOURCE_ID)
       return false
 
+    if (this.maybeRecoverFromGiveUpViaAutonomy(event))
+      return false
+
     if (event.type !== 'perception')
       return true
 
@@ -2320,7 +3429,6 @@ export class Brain {
     if (signal.type !== 'chat_message')
       return
 
-    this.givenUp = false
-    this.giveUpReason = undefined
+    this.clearGiveUpState('player_chat')
   }
 }
