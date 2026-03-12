@@ -72,15 +72,22 @@ export async function goToPosition(
   const result = await patchedGoto(mineflayer.bot, new goals.GoalNear(x, y, z, minDistance), {
     onProgress: options.onProgress,
   })
+  const recoveredResult = !result.ok
+    && result.reason === 'interrupted'
+    && mineflayer.bot.entity?.position
+    ? await patchedGoto(mineflayer.bot, new goals.GoalNear(x, y, z, minDistance), {
+        onProgress: options.onProgress,
+      })
+    : result
 
-  if (result.ok) {
+  if (recoveredResult.ok) {
     log(mineflayer, `You have reached ${x}, ${y}, ${z}.`)
   }
   else {
     log(mineflayer, `Navigation to ${x}, ${y}, ${z} ended: ${result.reason} — ${result.message}`)
   }
 
-  return result
+  return recoveredResult
 }
 
 export async function goToNearestBlock(
@@ -221,7 +228,8 @@ export async function moveAway(mineflayer: Mineflayer, distance: number): Promis
     let newZ: number = 0
     let suitableGoal = false
 
-    while (!suitableGoal) {
+    const MAX_ATTEMPTS = 50
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const rand1 = randomInt(0, 2)
       const rand2 = randomInt(0, 2)
       const bigRand1 = randomInt(0, 101)
@@ -238,7 +246,12 @@ export async function moveAway(mineflayer: Mineflayer, distance: number): Promis
 
       if (block?.name !== 'water' && block?.name !== 'lava') {
         suitableGoal = true
+        break
       }
+    }
+
+    if (!suitableGoal) {
+      logger.log(`Could not find non-liquid destination after ${MAX_ATTEMPTS} attempts, using last candidate`)
     }
 
     const farGoal = new pathfinder.goals.GoalXZ(newX, newZ)
@@ -267,15 +280,32 @@ export async function moveAwayFromEntity(
 }
 
 export async function stay(mineflayer: Mineflayer, seconds = 30): Promise<boolean> {
-  const start = Date.now()
-  const targetTime = seconds === -1 ? Infinity : start + seconds * 1000
+  const MAX_STAY_SECONDS = 300
+  const effectiveSeconds = seconds === -1
+    ? MAX_STAY_SECONDS
+    : Math.min(Math.max(seconds, 0), MAX_STAY_SECONDS)
 
-  while (Date.now() < targetTime) {
-    await sleep(500)
+  const start = Date.now()
+  const targetTime = start + effectiveSeconds * 1000
+
+  let interrupted = false
+  const onInterrupt = () => { interrupted = true }
+  mineflayer.once('interrupt', onInterrupt)
+
+  try {
+    while (Date.now() < targetTime && !interrupted) {
+      await sleep(500)
+    }
+  }
+  finally {
+    mineflayer.removeListener('interrupt', onInterrupt)
   }
 
-  log(mineflayer, `I stayed for ${(Date.now() - start) / 1000} seconds.`)
-  return true
+  const elapsed = (Date.now() - start) / 1000
+  log(mineflayer, interrupted
+    ? `I was interrupted after staying ${elapsed} seconds.`
+    : `I stayed for ${elapsed} seconds.`)
+  return !interrupted
 }
 
 export async function goToBed(mineflayer: Mineflayer): Promise<boolean> {

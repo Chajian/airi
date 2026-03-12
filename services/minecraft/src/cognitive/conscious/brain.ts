@@ -1298,12 +1298,20 @@ export class Brain {
     if (elapsedMs < config.auto.giveUpRecoveryMs)
       return false
 
-    const payload = (event.payload ?? {}) as Record<string, unknown>
-    payload.reason = 'autonomy_recovery_tick'
-    payload.recoveryAfterMs = elapsedMs
-    if (typeof this.giveUpReason === 'string')
-      payload.giveUpReason = this.giveUpReason
-    event.payload = payload
+    this.appendLlmLog({
+      turnId: this.turnCounter,
+      kind: 'scheduler',
+      eventType: 'system_alert',
+      sourceType: 'system',
+      sourceId: 'brain:autonomy_recovery',
+      tags: ['autonomy', 'recovery', 'give_up'],
+      text: `Autonomy recovery tick after ${elapsedMs}ms`,
+      metadata: {
+        reason: 'autonomy_recovery_tick',
+        recoveryAfterMs: elapsedMs,
+        ...(typeof this.giveUpReason === 'string' ? { giveUpReason: this.giveUpReason } : {}),
+      },
+    })
 
     this.clearGiveUpState('autonomy_timeout')
     return true
@@ -1780,7 +1788,47 @@ export class Brain {
         || normalized.includes('stagnation')
     })
 
+    const recoverableGatherErrors = errorSummaries.filter((summary) => {
+      const normalized = summary.toLowerCase()
+      if (!normalized.includes('gatherwood'))
+        return false
+      return normalized.includes('could not gather wood')
+        || normalized.includes('reachable nearby tree')
+        || normalized.includes('failed to collect any')
+    })
+
     return recoverableNavigationErrors.length >= ERROR_BURST_THRESHOLD
+      || recoverableGatherErrors.length >= ERROR_BURST_THRESHOLD
+  }
+
+  private shouldSuppressErrorBurstGuardForRecoverableBootstrapCrafting(
+    errorSummaries: string[],
+    mission: ReturnType<MissionManager['getMission']>,
+  ): boolean {
+    if (!mission)
+      return false
+
+    const isBootstrapMission = mission.stage === 'gather_wood'
+      || mission.stage === 'craft_stone_tools'
+      || mission.nextStepId === 'craft_planks'
+      || mission.nextStepId === 'craft_sticks'
+      || mission.nextStepId === 'craft_wooden_pickaxe'
+      || mission.nextStepId === 'collect_cobblestone'
+    if (!isBootstrapMission)
+      return false
+
+    const recoverableBootstrapErrors = errorSummaries.filter((summary) => {
+      const normalized = summary.toLowerCase()
+      const mentionsCollectStone = normalized.includes('collectblocks')
+        || normalized.includes('collect stone')
+      if (!mentionsCollectStone)
+        return false
+
+      return normalized.includes('could not craft any pickaxe')
+        || normalized.includes('don\'t have right tools to harvest stone')
+    })
+
+    return recoverableBootstrapErrors.length >= ERROR_BURST_THRESHOLD
   }
 
   private maybeActivateErrorBurstGuard(
@@ -1807,6 +1855,23 @@ export class Brain {
         sourceId: ERROR_BURST_GUARD_SOURCE_ID,
         tags: ['scheduler', 'error_burst', 'suppressed', 'recoverable_log_search'],
         text: 'Suppressed error burst guard for recoverable collect_logs navigation failures',
+        metadata: {
+          errorTurnIds,
+          recentErrorSummary: summaries.slice(0, ERROR_BURST_WINDOW_TURNS),
+        },
+      })
+      return
+    }
+
+    if (this.shouldSuppressErrorBurstGuardForRecoverableBootstrapCrafting(summaries, this.missionManager.getMission())) {
+      this.appendLlmLog({
+        turnId,
+        kind: 'scheduler',
+        eventType: event.type,
+        sourceType: event.source.type,
+        sourceId: ERROR_BURST_GUARD_SOURCE_ID,
+        tags: ['scheduler', 'error_burst', 'suppressed', 'recoverable_bootstrap_crafting'],
+        text: 'Suppressed error burst guard for recoverable early bootstrap crafting failures',
         metadata: {
           errorTurnIds,
           recentErrorSummary: summaries.slice(0, ERROR_BURST_WINDOW_TURNS),

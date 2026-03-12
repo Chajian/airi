@@ -13,6 +13,7 @@ import { createQueryRuntime } from './query-dsl'
 interface JavaScriptPlannerOptions {
   timeoutMs?: number
   maxActionsPerTurn?: number
+  maxEvaluationMs?: number
 }
 
 interface ActionRuntimeResult {
@@ -129,10 +130,12 @@ export class JavaScriptPlanner {
   private readonly maxActionsPerTurn: number
   private readonly sandbox: Record<string, unknown>
   private readonly timeoutMs: number
+  private readonly maxEvaluationMs: number
 
   constructor(options: JavaScriptPlannerOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? 750
     this.maxActionsPerTurn = options.maxActionsPerTurn ?? 5
+    this.maxEvaluationMs = options.maxEvaluationMs ?? 120_000
     this.sandbox = {}
     this.context = vm.createContext(this.sandbox)
     this.installBuiltins()
@@ -160,7 +163,25 @@ export class JavaScriptPlanner {
 
     try {
       const wrapped = `(async () => {\n${script}\n})()`
-      const result = await new vm.Script(wrapped).runInContext(this.context, { timeout: this.timeoutMs })
+      const promise = new vm.Script(wrapped).runInContext(this.context, { timeout: this.timeoutMs })
+
+      // The vm timeout only constrains synchronous compilation.
+      // Use Promise.race to enforce an overall async evaluation timeout.
+      let evaluationTimer: ReturnType<typeof setTimeout> | undefined
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        evaluationTimer = setTimeout(
+          () => reject(new Error(`Evaluation timeout: exceeded ${this.maxEvaluationMs}ms`)),
+          this.maxEvaluationMs,
+        )
+      })
+
+      let result: unknown
+      try {
+        result = await Promise.race([promise, timeoutPromise])
+      }
+      finally {
+        clearTimeout(evaluationTimer)
+      }
 
       const returnValue = typeof result === 'undefined'
         ? undefined

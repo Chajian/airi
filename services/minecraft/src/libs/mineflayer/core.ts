@@ -44,6 +44,7 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
   private respawnRequestedAt: number | null = null
   private respawnTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectSpawnTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempts: number = 0
   private isReconnecting: boolean = false
   private isStopping: boolean = false
@@ -56,6 +57,7 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
   private logger: Logg
   private commands: Map<string, EventsHandler<'command'>> = new Map()
   private ticker: Ticker = new Ticker()
+  private activeChatHandler: ((username: string, message: string) => void) | null = null
 
   constructor(options: MineflayerOptions) {
     super()
@@ -202,7 +204,11 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     })
 
     mineflayer.bot.on('spawn', () => {
-      mineflayer.bot.on('chat', mineflayer.handleCommand())
+      if (mineflayer.activeChatHandler) {
+        mineflayer.bot.removeListener('chat', mineflayer.activeChatHandler)
+      }
+      mineflayer.activeChatHandler = mineflayer.handleCommand()
+      mineflayer.bot.on('chat', mineflayer.activeChatHandler)
     })
 
     mineflayer.bot.on('spawn', async () => {
@@ -275,13 +281,21 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       this.reconnectTimer = null
     }
 
+    if (this.reconnectSpawnTimer) {
+      clearTimeout(this.reconnectSpawnTimer)
+      this.reconnectSpawnTimer = null
+    }
+
     for (const plugin of this.options?.plugins || []) {
       if (plugin.beforeCleanup) {
         await plugin.beforeCleanup(this)
       }
     }
     this.components.cleanup()
-    this.bot.removeListener('chat', this.handleCommand())
+    if (this.activeChatHandler) {
+      this.bot.removeListener('chat', this.activeChatHandler)
+      this.activeChatHandler = null
+    }
     this.bot.quit()
     this.removeAllListeners()
   }
@@ -383,8 +397,20 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       // Reload plugins sequentially and expose readiness to spawn hooks.
       this.reconnectPluginSetupPromise = this.initializeReconnectPlugins().catch((error) => {
         this.logger.errorWithError('Reconnect plugin initialization failed', error as Error)
-        throw error
+        // Don't re-throw: let the spawn handler degrade gracefully
       })
+
+      // Safety net: if spawn never fires within 30s, reset isReconnecting
+      // so future disconnect events can trigger a new reconnect attempt.
+      if (this.reconnectSpawnTimer)
+        clearTimeout(this.reconnectSpawnTimer)
+      this.reconnectSpawnTimer = setTimeout(() => {
+        this.reconnectSpawnTimer = null
+        if (this.isReconnecting) {
+          this.logger.error('Reconnect spawn timeout (30s), resetting reconnect state')
+          this.isReconnecting = false
+        }
+      }, 30_000)
 
       this.logger.log('Reconnect initiated, waiting for spawn...')
     }
@@ -442,6 +468,10 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
       this.ready = true
       this.reconnectAttempts = 0
       this.isReconnecting = false
+      if (this.reconnectSpawnTimer) {
+        clearTimeout(this.reconnectSpawnTimer)
+        this.reconnectSpawnTimer = null
+      }
       this.logger.log('Bot ready (reconnected)')
       this.duplicateLoginCount = 0
       this.duplicateLoginWindowStart = null
@@ -499,7 +529,11 @@ export class Mineflayer extends EventEmitter<EventHandlers> {
     })
 
     this.bot.on('spawn', () => {
-      this.bot.on('chat', this.handleCommand())
+      if (this.activeChatHandler) {
+        this.bot.removeListener('chat', this.activeChatHandler)
+      }
+      this.activeChatHandler = this.handleCommand()
+      this.bot.on('chat', this.activeChatHandler)
     })
 
     this.bot.on('spawn', async () => {
