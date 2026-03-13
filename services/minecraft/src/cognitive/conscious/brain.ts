@@ -33,7 +33,6 @@ import { buildConsciousContextView } from './context-view'
 import { createHistoryRuntime } from './history-query'
 import { JavaScriptPlanner } from './js-planner'
 import { createLlmLogRuntime } from './llm-log'
-import { createQueryRuntime } from './query-dsl'
 import {
   isLikelyAuthOrBadArgError,
   isRateLimitError,
@@ -44,6 +43,7 @@ import {
 import { PATTERN_CATALOG } from './patterns/catalog'
 import { createPatternRuntime } from './patterns/runtime'
 import { generateBrainSystemPrompt } from './prompts/brain-prompt'
+import { createQueryRuntime } from './query-dsl'
 import { normalizeReplScript } from './repl-code-normalizer'
 import { createCancellationToken } from './task-state'
 
@@ -244,6 +244,10 @@ const NO_ACTION_STAGNATION_REPEAT_LIMIT = 2
 const ERROR_BURST_GUARD_SOURCE_ID = 'brain:error_burst_guard'
 const ERROR_BURST_THRESHOLD = 3
 const ERROR_BURST_WINDOW_TURNS = 5
+const LLM_CALL_TIMEOUT_MS = 60_000
+const LLM_DIAGNOSIS_TIMEOUT_MS = 30_000
+const MAX_QUEUE_SIZE = 50
+const MAX_CONTEXT_CHARS = 120_000
 
 function getEventPriority(event: BotEvent): number {
   if (event.type === 'perception') {
@@ -338,6 +342,10 @@ export class Brain {
   private noActionFollowupBudgetRemaining = NO_ACTION_FOLLOWUP_BUDGET_DEFAULT
   private noActionFollowupLastSignature: string | null = null
   private noActionFollowupStagnationCount = 0
+  private lastControlActionErrorSignature: string | null = null
+  private consecutiveIdenticalControlErrors: number = 0
+  private static readonly IDENTICAL_ERROR_LIMIT = 3
+  private consecutiveAuthErrors = 0
   private errorBurstGuardState: ErrorBurstGuardState | null = null
   private errorBurstGuardSuppressUntilTurnId = 0
   private unsubscribeEventBus: (() => void) | null = null
@@ -457,6 +465,14 @@ export class Brain {
     this.activeControlAction = null
     this.stopCancelledControlActionIds.clear()
     this.touchActionQueue()
+    this.queue.length = 0
+    this.conversationHistory.length = 0
+    this.llmLogEntries.length = 0
+    this.llmTraceEntries.length = 0
+    this.archivedContexts.length = 0
+    this.pendingControlActions.length = 0
+    this.recentControlActions.length = 0
+    this.consecutiveAuthErrors = 0
     this.runtimeMineflayer = null
   }
 
@@ -1045,8 +1061,7 @@ export class Brain {
     const lastFailure = mission.lastFailureReason?.toLowerCase() ?? ''
     if (lastFailure.includes('failed to collect any')
       || lastFailure.includes('no block found')
-      || lastFailure.includes('no more')
-    ) {
+      || lastFailure.includes('no more')) {
       return true
     }
 
@@ -1093,16 +1108,16 @@ export class Brain {
       case 'base.place_chest':
         return !base.hasChest && hasItem(name => name === 'chest')
       case 'base.basic_shelter_setup':
-        {
-          if (survival?.mode === 'shelter_recovery' && Boolean(base.anchor))
-            return true
-          const shelterPressure = survival?.timePhase === 'night' || (survival?.nearbyHostiles ?? 0) > 0
-          const hasShelterBlock = cobblestoneCount > 0 || plankCount > 0 || logCount > 0
-          const canCraftChest = !base.hasChest && (hasItem(name => name === 'chest') || plankCount >= 8 || logCount > 0)
-          const canCraftFurnace = !base.hasFurnace && (hasItem(name => name === 'furnace') || cobblestoneCount >= 8)
-          const canPlaceBed = !base.hasBed && hasItem(name => name.includes('bed'))
-          return canPlaceBed || canCraftFurnace || canCraftChest || (shelterPressure && hasShelterBlock)
-        }
+      {
+        if (survival?.mode === 'shelter_recovery' && Boolean(base.anchor))
+          return true
+        const shelterPressure = survival?.timePhase === 'night' || (survival?.nearbyHostiles ?? 0) > 0
+        const hasShelterBlock = cobblestoneCount > 0 || plankCount > 0 || logCount > 0
+        const canCraftChest = !base.hasChest && (hasItem(name => name === 'chest') || plankCount >= 8 || logCount > 0)
+        const canCraftFurnace = !base.hasFurnace && (hasItem(name => name === 'furnace') || cobblestoneCount >= 8)
+        const canPlaceBed = !base.hasBed && hasItem(name => name.includes('bed'))
+        return canPlaceBed || canCraftFurnace || canCraftChest || (shelterPressure && hasShelterBlock)
+      }
       default:
         return true
     }
@@ -1656,10 +1671,15 @@ export class Brain {
         },
       ]
 
-      const result = await this.deps.llmAgent.callLLM({
-        messages,
-        reasoning: { effort: 'low' },
-      })
+      const result = await Promise.race([
+        this.deps.llmAgent.callLLM({
+          messages,
+          reasoning: { effort: 'low' },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('LLM diagnosis call timed out after 30s')), LLM_DIAGNOSIS_TIMEOUT_MS),
+        ),
+      ])
       const reflection = truncateForPrompt(result.text?.trim() || 'empty diagnosis response', 320)
       this.diagnosisManager.noteReflection()
       this.deps.logger.withFields({
@@ -2274,6 +2294,8 @@ export class Brain {
           entry.finishedAt = Date.now()
           this.pushRecentControlAction(entry)
           this.completedControlActionsSinceLastFeedback++
+          this.lastControlActionErrorSignature = null
+          this.consecutiveIdenticalControlErrors = 0
 
           this.appendLlmLog({
             turnId: entry.sourceTurnId,
@@ -2350,6 +2372,16 @@ export class Brain {
           this.activeControlAction = null
           this.touchActionQueue()
 
+          // Identical-error circuit breaker: detect rapid-fire identical failures
+          const errorSignature = `${entry.action.tool}:${errorMessage}`
+          if (errorSignature === this.lastControlActionErrorSignature) {
+            this.consecutiveIdenticalControlErrors++
+          }
+          else {
+            this.lastControlActionErrorSignature = errorSignature
+            this.consecutiveIdenticalControlErrors = 1
+          }
+
           this.appendLlmLog({
             turnId: entry.sourceTurnId,
             kind: 'scheduler',
@@ -2365,20 +2397,53 @@ export class Brain {
             },
           })
 
-          await this.enqueueEvent(bot, {
-            type: 'feedback',
-            payload: {
-              status: 'failure',
-              action: entry.action,
-              error: errorMessage,
-              summary: {
-                failedActionId: entry.id,
-                clearedPendingCount: clearedCount,
+          if (this.consecutiveIdenticalControlErrors >= Brain.IDENTICAL_ERROR_LIMIT) {
+            this.appendLlmLog({
+              turnId: entry.sourceTurnId,
+              kind: 'scheduler',
+              eventType: 'system_alert',
+              sourceType: 'system',
+              sourceId: 'brain:identical_error_circuit_breaker',
+              tags: ['scheduler', 'circuit_breaker', 'identical_error'],
+              text: `Identical error circuit breaker triggered after ${this.consecutiveIdenticalControlErrors} consecutive identical failures: ${entry.action.tool}`,
+              metadata: {
+                errorSignature,
+                consecutiveCount: this.consecutiveIdenticalControlErrors,
               },
-            },
-            source: { type: 'system', id: 'executor' },
-            timestamp: Date.now(),
-          })
+            })
+
+            this.lastControlActionErrorSignature = null
+            this.consecutiveIdenticalControlErrors = 0
+
+            await this.enqueueEvent(bot, {
+              type: 'system_alert',
+              payload: {
+                reason: 'identical_error_circuit_breaker',
+                consecutiveCount: Brain.IDENTICAL_ERROR_LIMIT,
+                errorSignature,
+                lastError: errorMessage,
+                guidance: 'The same action failed identically multiple times in a row. Call giveUp(...) and explain the issue in chat.',
+              },
+              source: { type: 'system', id: 'brain:identical_error_circuit_breaker' },
+              timestamp: Date.now(),
+            })
+          }
+          else {
+            await this.enqueueEvent(bot, {
+              type: 'feedback',
+              payload: {
+                status: 'failure',
+                action: entry.action,
+                error: errorMessage,
+                summary: {
+                  failedActionId: entry.id,
+                  clearedPendingCount: clearedCount,
+                },
+              },
+              source: { type: 'system', id: 'executor' },
+              timestamp: Date.now(),
+            })
+          }
           break
         }
         finally {
@@ -2558,6 +2623,17 @@ export class Brain {
 
   private async enqueueEvent(bot: MineflayerWithAgents, event: BotEvent): Promise<void> {
     return new Promise((resolve, reject) => {
+      // Backpressure: drop oldest low-priority events when queue is full
+      while (this.queue.length >= MAX_QUEUE_SIZE) {
+        const dropIdx = this.queue.findLastIndex(
+          item => getEventPriority(item.event) >= EVENT_PRIORITY_FEEDBACK,
+        )
+        if (dropIdx === -1)
+          break
+        const [dropped] = this.queue.splice(dropIdx, 1)
+        dropped.resolve()
+      }
+
       this.queue.push({ event, resolve, reject })
       // Use setImmediate to avoid re-entrant processQueue calls that could
       // bypass the isProcessing guard during the finally block.
@@ -2867,6 +2943,18 @@ export class Brain {
         // Build messages: system + [CONTEXT_HISTORY prefix] + active context messages + new user message
         const contextHistoryMsg = this.getContextHistoryMessage()
         const activeMessages = this.conversationHistory.slice(this.activeContextStartIndex)
+
+        // M7: Character-budget guard to prevent oversized LLM requests
+        let estimatedChars = systemPrompt.length
+          + (contextHistoryMsg?.length ?? 0)
+          + userMessage.length
+          + activeMessages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0)
+
+        while (estimatedChars > MAX_CONTEXT_CHARS && activeMessages.length > 2) {
+          const removed = activeMessages.shift()!
+          estimatedChars -= (typeof removed.content === 'string' ? removed.content.length : 0)
+        }
+
         const messages: Message[] = [
           { role: 'system', content: systemPrompt },
           ...(contextHistoryMsg ? [{ role: 'user' as const, content: contextHistoryMsg }] : []),
@@ -2902,9 +2990,14 @@ export class Brain {
 
         const traceStart = Date.now()
 
-        const llmResult = await this.deps.llmAgent.callLLM({
-          messages,
-        })
+        const llmResult = await Promise.race([
+          this.deps.llmAgent.callLLM({
+            messages,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('LLM call timed out after 60s')), LLM_CALL_TIMEOUT_MS),
+          ),
+        ])
 
         const content = llmResult.text
         const reasoning = llmResult.reasoning
@@ -2975,6 +3068,7 @@ export class Brain {
           lastContextView: this.lastContextView,
         })
 
+        this.consecutiveAuthErrors = 0
         break // Success, exit retry loop
       }
       catch (err) {
@@ -2986,15 +3080,30 @@ export class Brain {
         this.deps.logger.withError(err).error(`Brain: Decision attempt failed (attempt ${attempt}/${maxAttempts}, retry: ${shouldRetry}, rateLimit: ${isRateLimit})`)
 
         if (!shouldRetry) {
-          if (isAuthOrBadArg)
+          if (isAuthOrBadArg) {
+            this.consecutiveAuthErrors++
+            if (this.consecutiveAuthErrors >= 2) {
+              this.paused = true
+              this.deps.logger.error('Brain: Paused after consecutive auth errors. Check API configuration.')
+              this.appendLlmLog({
+                turnId,
+                kind: 'scheduler',
+                eventType: event.type,
+                sourceType: event.source.type,
+                sourceId: event.source.id,
+                tags: ['scheduler', 'paused', 'auth_error'],
+                text: `Paused after ${this.consecutiveAuthErrors} consecutive auth errors`,
+              })
+            }
             throw err
+          }
 
           this.deps.logger.withError(err).warn('Brain: Decision attempts exhausted, skipping turn')
           break
         }
 
         const backoffMs = isRateLimit
-          ? Math.min(5000, 1000 * attempt) + Math.floor(Math.random() * 200)
+          ? Math.min(30_000, 2000 * (2 ** (attempt - 1))) + Math.floor(Math.random() * 1000)
           : 150
         await sleep(backoffMs)
 
@@ -3051,11 +3160,14 @@ export class Brain {
       this.conversationHistory.push({ role: 'user', content: userMessage })
       // Store reasoning in the assistant message's reasoning field (if available)
       // Reasoning is transient thinking and doesn't need the [REASONING] prefix hack anymore
+      const reasoning = usedDeterministicTemplate
+        ? (capturedReasoning ? `deterministic_autonomy_template | ${capturedReasoning}` : 'deterministic_autonomy_template')
+        : (capturedReasoning || undefined)
+
       this.conversationHistory.push({
         role: 'assistant',
         content: result,
-        ...(usedDeterministicTemplate ? { reasoning: 'deterministic_autonomy_template' } : {}),
-        ...(capturedReasoning && { reasoning: capturedReasoning }),
+        ...(reasoning !== undefined && { reasoning }),
       } as Message)
 
       // Trim conversation history as an in-memory safety net.

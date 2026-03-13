@@ -77,9 +77,14 @@ export async function ensurePlanks(mineflayer: Mineflayer, neededAmount: number)
     if (availableLogs.length === 0) {
       logger.log(`Bot: Not enough logs. Gathering ${logsNeeded} logs.`)
       try {
-        await gatherWood(mineflayer, logsNeeded, 80)
+        const result = await gatherWood(mineflayer, logsNeeded, 80)
+        if (!result.ok) {
+          throw new ActionError('RESOURCE_MISSING', 'Could not gather wood', { item: 'log', count: logsNeeded })
+        }
       }
       catch (error) {
+        if (error instanceof ActionError)
+          throw error
         throw new ActionError('RESOURCE_MISSING', 'Could not gather wood', { item: 'log', count: logsNeeded, originalError: error })
       }
 

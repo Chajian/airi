@@ -62,13 +62,20 @@ export async function craftRecipe(
 
     while (attempts < maxRetries && !success) {
       try {
-        await goToPosition(
+        const navResult = await goToPosition(
           mineflayer,
           craftingTable.position.x,
           craftingTable.position.y,
           craftingTable.position.z,
           1,
         )
+        if (!navResult.ok) {
+          throw new ActionError('NAVIGATION_FAILED', `Could not reach crafting table: ${navResult.reason}`, {
+            target: craftingTable.position,
+            reason: navResult.reason,
+            message: navResult.message,
+          })
+        }
         const recipes = mineflayer.bot.recipesFor(itemId, null, 1, craftingTable)
         if (!recipes || recipes.length === 0) {
           // If we have a crafting table but still no recipes, we are missing materials
@@ -100,7 +107,15 @@ export async function craftRecipe(
   ): Promise<boolean> {
     let craftingTable = getNearestBlock(mineflayer, 'crafting_table', craftingTableRange)
     if (craftingTable) {
-      return await moveToAndCraft(craftingTable)
+      try {
+        return await moveToAndCraft(craftingTable)
+      }
+      catch (error) {
+        if (!(error instanceof ActionError) || error.code !== 'NAVIGATION_FAILED')
+          throw error
+
+        logger.log('Existing crafting table is unreachable. Falling back to placing a local crafting table.')
+      }
     }
 
     logger.log(`No crafting table nearby, attempting to place one.`)
@@ -109,7 +124,7 @@ export async function craftRecipe(
 
     const pos = getNearestFreeSpace(mineflayer, 1, 10)
     if (pos) {
-      moveAway(mineflayer, 4)
+      await moveAway(mineflayer, 4)
       logger.log(
         `Placing crafting table at position (${pos.x}, ${pos.y}, ${pos.z}).`,
       )
@@ -205,7 +220,8 @@ export async function craftRecipe(
 }
 
 export async function smeltItem(mineflayer: Mineflayer, itemName: string, num = 1): Promise<boolean> {
-  const foods = [
+  const smeltableInputs = [
+    // Foods (raw → cooked)
     'beef',
     'chicken',
     'cod',
@@ -214,34 +230,70 @@ export async function smeltItem(mineflayer: Mineflayer, itemName: string, num = 
     'rabbit',
     'salmon',
     'tropical_fish',
+    // Logs → charcoal
+    'oak_log',
+    'birch_log',
+    'spruce_log',
+    'jungle_log',
+    'acacia_log',
+    'dark_oak_log',
+    'mangrove_log',
+    'cherry_log',
+    // Other common smeltable inputs
+    'sand',
+    'red_sand',
+    'cobblestone',
+    'clay_ball',
+    'kelp',
+    'cactus',
+    'stone',
+    'netherrack',
+    'ancient_debris',
+    'wet_sponge',
+    'potato',
   ]
-  if (!itemName.includes('raw') && !foods.includes(itemName)) {
-    throw new ActionError('CRAFTING_FAILED', `Cannot smelt ${itemName}, must be a "raw" item`)
+  if (!itemName.includes('raw') && !smeltableInputs.includes(itemName)) {
+    throw new ActionError('CRAFTING_FAILED', `Cannot smelt ${itemName}, must be a raw ore, food, log, or other known smeltable input`)
   }
 
   let placedFurnace = false
-  let furnaceBlock = getNearestBlock(mineflayer, 'furnace', 32)
-  if (!furnaceBlock) {
-    // Try to place furnace
-    const hasFurnace = getInventoryCounts(mineflayer).furnace > 0
-    if (hasFurnace) {
-      const pos = getNearestFreeSpace(mineflayer, 1, 32)
-      if (pos) {
-        await placeBlock(mineflayer, 'furnace', pos.x, pos.y, pos.z)
-      }
-      else {
-        throw new ActionError('CRAFTING_FAILED', 'No suitable position found to place the furnace')
-      }
-      furnaceBlock = getNearestBlock(mineflayer, 'furnace', 32)
-      placedFurnace = true
-    }
+  const hasInventoryFurnace = () => getInventoryCounts(mineflayer).furnace > 0
+  const placeLocalFurnace = async (): Promise<Block | null> => {
+    if (!hasInventoryFurnace())
+      return null
+
+    const pos = getNearestFreeSpace(mineflayer, 1, 32)
+    if (!pos)
+      throw new ActionError('CRAFTING_FAILED', 'No suitable position found to place the furnace')
+
+    await placeBlock(mineflayer, 'furnace', pos.x, pos.y, pos.z)
+    placedFurnace = true
+    return getNearestBlock(mineflayer, 'furnace', 8)
   }
+
+  let furnaceBlock = getNearestBlock(mineflayer, 'furnace', 6)
+  if (!furnaceBlock && hasInventoryFurnace())
+    furnaceBlock = await placeLocalFurnace()
+  if (!furnaceBlock)
+    furnaceBlock = getNearestBlock(mineflayer, 'furnace', 32)
   if (!furnaceBlock) {
     throw new ActionError('RESOURCE_MISSING', 'There is no furnace nearby and I have no furnace to place')
   }
 
   if (mineflayer.bot.entity.position.distanceTo(furnaceBlock.position) > 4) {
-    await goToNearestBlock(mineflayer, 'furnace', 4, 32)
+    try {
+      await goToNearestBlock(mineflayer, 'furnace', 4, 32)
+    }
+    catch (error) {
+      if (!hasInventoryFurnace())
+        throw error
+
+      logger.log('Existing furnace is unreachable. Falling back to placing a local furnace.')
+      furnaceBlock = await placeLocalFurnace()
+      if (!furnaceBlock)
+        throw error
+      await goToNearestBlock(mineflayer, 'furnace', 4, 8)
+    }
   }
   await mineflayer.bot.lookAt(furnaceBlock.position)
 
@@ -270,16 +322,44 @@ export async function smeltItem(mineflayer: Mineflayer, itemName: string, num = 
 
   // Fuel the furnace
   if (!furnace.fuelItem()) {
-    const fuel = mineflayer.bot.inventory
-      .items()
-      .find(item => item.name === 'coal' || item.name === 'charcoal')
-    const putFuel = Math.ceil(num / 8)
-    if (!fuel || fuel.count < putFuel) {
+    const fuelInventory = mineflayer.bot.inventory.items()
+    const fuelPriorities = [
+      { names: ['coal', 'charcoal'], smeltCount: 8 },
+      {
+        names: ['oak_planks', 'birch_planks', 'spruce_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks'],
+        smeltCount: 1.5,
+      },
+      {
+        names: ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'],
+        smeltCount: 1.5,
+      },
+      { names: ['stick'], smeltCount: 0.5 },
+    ] as const
+
+    const availableFuel = fuelPriorities
+      .flatMap((group) => {
+        const nameSet = new Set<string>(group.names)
+        return fuelInventory
+          .filter(item => nameSet.has(item.name))
+          .map((item) => {
+            const reservedForInput = item.name === itemName ? num : 0
+            const usableCount = Math.max(0, item.count - reservedForInput)
+            return {
+              item,
+              usableCount,
+              putFuel: Math.max(1, Math.ceil(num / group.smeltCount)),
+            }
+          })
+      })
+      .find(candidate => candidate.usableCount >= candidate.putFuel)
+
+    if (!availableFuel) {
       if (placedFurnace)
         await collectBlock(mineflayer, 'furnace', 1)
-      throw new ActionError('RESOURCE_MISSING', `I do not have enough coal or charcoal to smelt`, { required: putFuel })
+      throw new ActionError('RESOURCE_MISSING', `I do not have enough smelting fuel to smelt`, { required: num })
     }
-    await furnace.putFuel(fuel.type, null, putFuel)
+
+    await furnace.putFuel(availableFuel.item.type, null, availableFuel.putFuel)
   }
 
   // Put the items in the furnace
@@ -295,6 +375,7 @@ export async function smeltItem(mineflayer: Mineflayer, itemName: string, num = 
   let total = 0
   let collectedLast = true
   let smeltedItem: Item | null = null
+  let timedOut = false
   await new Promise(resolve => setTimeout(resolve, 200))
   // Wait limit 30s per item?
   const maxWait = num * 12000 // approx 10s per item + buffer
@@ -306,6 +387,8 @@ export async function smeltItem(mineflayer: Mineflayer, itemName: string, num = 
 
     // Safety break
     if (waited > maxWait) {
+      timedOut = true
+      logger.log(`Smelt timed out after ${waited}ms waiting for ${num} items (got ${total} so far)`)
       break
     }
 
@@ -334,7 +417,8 @@ export async function smeltItem(mineflayer: Mineflayer, itemName: string, num = 
   }
 
   if (total < num) {
-    throw new ActionError('CRAFTING_FAILED', `Failed to smelt all items, only got ${total}/${num}`)
+    const timeoutSuffix = timedOut ? ` (timed out after ${waited}ms)` : ''
+    throw new ActionError('CRAFTING_FAILED', `Failed to smelt all items, only got ${total}/${num}${timeoutSuffix}`)
   }
 
   logger.log(

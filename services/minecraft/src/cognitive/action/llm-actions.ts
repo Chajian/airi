@@ -5,7 +5,12 @@ import { z } from 'zod'
 
 import { matchesBlockAlias } from '../../skills/actions/block-type-normalizer'
 import { collectBlock } from '../../skills/actions/collect-block'
+import { gatherCoal } from '../../skills/actions/gather-coal'
+import { gatherRawIron } from '../../skills/actions/gather-raw-iron'
+import { gatherWood } from '../../skills/actions/gather-wood'
 import { discard, equip, putInChest, takeFromChest } from '../../skills/actions/inventory'
+import { selectSurfaceEscapeCandidates } from '../../skills/actions/surface-escape-selector'
+import { selectTreeBaseCandidates } from '../../skills/actions/tree-base-selector'
 import { activateNearestBlock, breakBlockAt, placeBlock } from '../../skills/actions/world-interactions'
 import { getNearestFreeSpace } from '../../skills/world'
 import { ActionError } from '../../utils/errors'
@@ -359,6 +364,150 @@ export const actionsList: Action[] = [
     perform: mineflayer => async (item_name: string, num: number) => {
       await discard(mineflayer, item_name, num)
       return `Discarded [${item_name}]x${num}`
+    },
+  },
+  {
+    name: 'scanSurfaceAccessPoints',
+    description: 'Return nearby surface stand positions that are meaningfully above the bot, useful for escaping underground wood-search loops before retrying resource scans.',
+    execution: 'sync',
+    readonly: true,
+    schema: z.object({
+      max_distance: z.number().int().describe('The maximum search radius for surface access points.').min(8).max(32).default(20),
+      min_gain: z.number().int().describe('Minimum vertical gain above the current Y level.').min(4).max(64).default(6),
+      limit: z.number().int().describe('Maximum number of surface access candidates to return.').min(1).max(8).default(4),
+    }),
+    perform: mineflayer => (max_distance: number, min_gain: number, limit: number) => {
+      return selectSurfaceEscapeCandidates(mineflayer, max_distance, { minGain: min_gain })
+        .slice(0, limit)
+        .map(candidate => ({
+          standPos: toCoord(candidate.standPosition),
+          surfacePos: toCoord(candidate.surfaceBlock.position),
+          surfaceName: candidate.surfaceBlock.name,
+          horizontalDistance: candidate.horizontalDistance,
+          verticalGain: candidate.verticalGain,
+        }))
+    },
+  },
+  {
+    name: 'scanTreeBases',
+    description: 'Return nearby reachable tree-base candidates so deterministic patterns can choose a whole tree instead of a canopy log.',
+    execution: 'sync',
+    readonly: true,
+    schema: z.object({
+      max_distance: z.number().int().describe('The maximum search radius for tree-base candidates.').min(8).default(32),
+      limit: z.number().int().describe('Maximum number of tree candidates to return.').min(1).max(8).default(4),
+      avoid_x: z.number().describe('Optional X coordinate of a failed tree zone to avoid.').optional(),
+      avoid_y: z.number().describe('Optional Y coordinate of a failed tree zone to avoid.').optional(),
+      avoid_z: z.number().describe('Optional Z coordinate of a failed tree zone to avoid.').optional(),
+      avoid_radius: z.number().int().describe('Optional horizontal radius for the failed tree zone.').min(1).default(8),
+    }),
+    perform: mineflayer => (
+      max_distance: number,
+      limit: number,
+      avoid_x?: number,
+      avoid_y?: number,
+      avoid_z?: number,
+      avoid_radius: number = 8,
+    ) => {
+      const avoidZone = typeof avoid_x === 'number' && typeof avoid_y === 'number' && typeof avoid_z === 'number'
+        ? new Vec3(avoid_x, avoid_y, avoid_z)
+        : null
+
+      return selectTreeBaseCandidates(mineflayer, max_distance)
+        .filter((candidate) => {
+          if (!avoidZone)
+            return true
+          return Math.hypot(candidate.clusterCenter.x - avoidZone.x, candidate.clusterCenter.z - avoidZone.z) > avoid_radius
+        })
+        .slice(0, limit)
+        .map(candidate => ({
+          basePos: toCoord(candidate.baseBlock.position),
+          clusterCenter: toCoord(candidate.clusterCenter),
+          approachPos: candidate.approachPosition ? toCoord(candidate.approachPosition) : null,
+          horizontalDistance: candidate.horizontalDistance,
+          trunkHeightEstimate: candidate.trunkHeightEstimate,
+          name: candidate.baseBlock.name,
+        }))
+    },
+  },
+  {
+    name: 'gatherWood',
+    description: 'Gather logs from the nearest tree base instead of targeting canopy blocks directly.',
+    execution: 'async',
+    schema: z.object({
+      num: z.number().int().describe('The minimum number of logs to gather.').min(1),
+      max_distance: z.number().int().describe('The maximum search radius for candidate trees.').min(8).default(32),
+      target_x: z.number().describe('Optional X coordinate for the preferred tree candidate.').optional(),
+      target_y: z.number().describe('Optional Y coordinate for the preferred tree candidate.').optional(),
+      target_z: z.number().describe('Optional Z coordinate for the preferred tree candidate.').optional(),
+      avoid_x: z.number().describe('Optional X coordinate of a failed tree zone to avoid.').optional(),
+      avoid_y: z.number().describe('Optional Y coordinate of a failed tree zone to avoid.').optional(),
+      avoid_z: z.number().describe('Optional Z coordinate of a failed tree zone to avoid.').optional(),
+      avoid_radius: z.number().int().describe('Optional horizontal radius for the failed tree zone.').min(1).default(8),
+    }),
+    perform: mineflayer => async (
+      num: number,
+      max_distance: number,
+      target_x?: number,
+      target_y?: number,
+      target_z?: number,
+      avoid_x?: number,
+      avoid_y?: number,
+      avoid_z?: number,
+      avoid_radius: number = 8,
+    ) => {
+      const preferredTarget = typeof target_x === 'number' && typeof target_y === 'number' && typeof target_z === 'number'
+        ? { x: target_x, y: target_y, z: target_z }
+        : null
+      const failedTreeZones = typeof avoid_x === 'number' && typeof avoid_y === 'number' && typeof avoid_z === 'number'
+        ? [{ x: avoid_x, y: avoid_y, z: avoid_z }]
+        : []
+      const result = await gatherWood(mineflayer, num, max_distance, {
+        preferredTarget,
+        failedTreeZones,
+        failedTreeZoneRadius: avoid_radius,
+      })
+      if (!result.ok)
+        throw new ActionError('RESOURCE_MISSING', 'Could not gather wood from any reachable nearby tree', { requested: num, maxDistance: max_distance, preferredTarget, failedTreeZones, avoidRadius: avoid_radius })
+      return `Gathered wood x${result.collected} (requested ${num})`
+    },
+  },
+  {
+    name: 'gatherCoal',
+    description: 'Gather nearby coal by approaching reachable ore faces and mining the local cluster instead of pathing directly into ore blocks.',
+    execution: 'async',
+    schema: z.object({
+      num: z.number().int().describe('The minimum number of coal items to gather.').min(1),
+      max_distance: z.number().int().describe('The maximum search radius for visible coal candidates.').min(8).default(32),
+    }),
+    perform: mineflayer => async (num: number, max_distance: number) => {
+      const result = await gatherCoal(mineflayer, num, max_distance)
+      if (!result.ok) {
+        throw new ActionError('RESOURCE_MISSING', 'Could not gather coal from any reachable nearby ore cluster', {
+          requested: num,
+          maxDistance: max_distance,
+        })
+      }
+      return `Gathered coal x${result.collected} (requested ${num})`
+    },
+  },
+  {
+    name: 'gatherRawIron',
+    description: 'Gather nearby raw iron by approaching reachable ore faces and mining the local vein instead of pathing directly into ore blocks.',
+    execution: 'async',
+    schema: z.object({
+      num: z.number().int().describe('The minimum number of raw iron items to gather.').min(1),
+      max_distance: z.number().int().describe('The maximum search radius for visible ore candidates.').min(8).default(32),
+    }),
+    perform: mineflayer => async (num: number, max_distance: number) => {
+      const result = await gatherRawIron(mineflayer, num, max_distance)
+      if (!result.ok) {
+        throw new ActionError('RESOURCE_MISSING', 'Could not gather raw iron from any reachable nearby ore cluster', {
+          requested: num,
+          maxDistance: max_distance,
+        })
+      }
+      return `Gathered raw iron x${result.collected} (requested ${num})`
     },
   },
   {

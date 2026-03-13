@@ -657,6 +657,83 @@ inv;
     expect(brain.llmLogEntries.some((entry: any) => entry.tags?.includes('recoverable_log_search'))).toBe(true)
   })
 
+  it('suppresses error-burst guard for recoverable collect_logs gatherWood failures', () => {
+    const brain: any = new Brain(createDeps('await skip()'))
+    brain.missionManager.getMission = vi.fn(() => ({
+      nextStepId: 'collect_logs',
+      templatePatternId: 'resource.collect_logs_local_scan',
+    }))
+
+    for (const turnId of [1, 2, 3]) {
+      brain.llmLogEntries.push({
+        id: turnId * 10,
+        turnId,
+        kind: 'turn_input',
+        eventType: 'feedback',
+        sourceType: 'system',
+        sourceId: 'executor',
+        tags: [],
+        text: 'turn input',
+        timestamp: Date.now(),
+      })
+      brain.llmLogEntries.push({
+        id: turnId * 10 + 1,
+        turnId,
+        kind: 'feedback',
+        eventType: 'feedback',
+        sourceType: 'system',
+        sourceId: 'executor',
+        tags: ['feedback', 'error', 'gatherWood'],
+        text: 'Action failed: gatherWood: Could not gather wood from any reachable nearby tree',
+        timestamp: Date.now(),
+      })
+    }
+
+    brain.maybeActivateErrorBurstGuard({} as any, createFeedbackEvent(), 4)
+
+    expect(brain.errorBurstGuardState).toBeNull()
+    expect(brain.llmLogEntries.some((entry: any) => entry.tags?.includes('recoverable_log_search'))).toBe(true)
+  })
+
+  it('suppresses error-burst guard for recoverable early bootstrap crafting failures', () => {
+    const brain: any = new Brain(createDeps('await skip()'))
+    brain.missionManager.getMission = vi.fn(() => ({
+      stage: 'gather_wood',
+      nextStepId: 'craft_planks',
+      templatePatternId: 'craft.planks_from_logs',
+    }))
+
+    for (const turnId of [1, 2, 3]) {
+      brain.llmLogEntries.push({
+        id: turnId * 10,
+        turnId,
+        kind: 'turn_input',
+        eventType: 'feedback',
+        sourceType: 'system',
+        sourceId: 'executor',
+        tags: [],
+        text: 'turn input',
+        timestamp: Date.now(),
+      })
+      brain.llmLogEntries.push({
+        id: turnId * 10 + 1,
+        turnId,
+        kind: 'feedback',
+        eventType: 'feedback',
+        sourceType: 'system',
+        sourceId: 'executor',
+        tags: ['feedback', 'error', 'collectBlocks'],
+        text: 'Action failed: collectBlocks: Could not craft any pickaxe while trying to collect stone',
+        timestamp: Date.now(),
+      })
+    }
+
+    brain.maybeActivateErrorBurstGuard({} as any, createFeedbackEvent(), 4)
+
+    expect(brain.errorBurstGuardState).toBeNull()
+    expect(brain.llmLogEntries.some((entry: any) => entry.tags?.includes('recoverable_bootstrap_crafting'))).toBe(true)
+  })
+
   it('includes mandatory give-up and chat instructions when error-burst guard is active', () => {
     const brain: any = new Brain(createDeps('await skip()'))
     brain.errorBurstGuardState = {
