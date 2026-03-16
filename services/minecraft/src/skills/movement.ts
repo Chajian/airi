@@ -72,9 +72,11 @@ export async function goToPosition(
   const result = await patchedGoto(mineflayer.bot, new goals.GoalNear(x, y, z, minDistance), {
     onProgress: options.onProgress,
   })
-  const recoveredResult = !result.ok
-    && result.reason === 'interrupted'
-    && mineflayer.bot.entity?.position
+  const shouldRetry = !result.ok && result.reason === 'interrupted' && mineflayer.bot.entity?.position
+  if (shouldRetry) {
+    logger.withFields({ reason: result.reason, elapsedMs: result.elapsedMs, distanceTraveled: result.distanceTraveled }).log(`goToPosition: first attempt interrupted, retrying`)
+  }
+  const recoveredResult = shouldRetry
     ? await patchedGoto(mineflayer.bot, new goals.GoalNear(x, y, z, minDistance), {
         onProgress: options.onProgress,
       })

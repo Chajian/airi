@@ -19,11 +19,21 @@ export interface StrategyProfile {
     cobblestoneForStonePickaxe: number
     cobblestoneForFurnace: number
     ironIngotTarget: number
+    expeditionFoodTarget: number
+    expeditionBlockTarget: number
+    diamondTarget: number
+    obsidianTarget: number
+    blazeRodTarget: number
+    enderPearlTarget: number
+    eyeOfEnderTarget: number
+    endFightFoodTarget: number
+    endFightBlockTarget: number
   }
   navigation: {
     watchdogStuckMsOverride: number | null
     localScanRadius: number
     localSearchWaypoints: number
+    localSearchMacroRings: number
   }
 }
 
@@ -53,11 +63,21 @@ export function createBaselineStrategyProfile(now: number = Date.now()): Strateg
       cobblestoneForStonePickaxe: 3,
       cobblestoneForFurnace: 8,
       ironIngotTarget: 3,
+      expeditionFoodTarget: 10,
+      expeditionBlockTarget: 32,
+      diamondTarget: 3,
+      obsidianTarget: 10,
+      blazeRodTarget: 6,
+      enderPearlTarget: 6,
+      eyeOfEnderTarget: 12,
+      endFightFoodTarget: 12,
+      endFightBlockTarget: 48,
     },
     navigation: {
       watchdogStuckMsOverride: null,
       localScanRadius: 24,
       localSearchWaypoints: 4,
+      localSearchMacroRings: 3,
     },
   }
 }
@@ -83,8 +103,18 @@ export function describeStrategyDiff(previous: StrategyProfile, next: StrategyPr
     describeChange('cobblestoneForStonePickaxe', previous.mission.cobblestoneForStonePickaxe, next.mission.cobblestoneForStonePickaxe),
     describeChange('cobblestoneForFurnace', previous.mission.cobblestoneForFurnace, next.mission.cobblestoneForFurnace),
     describeChange('ironIngotTarget', previous.mission.ironIngotTarget, next.mission.ironIngotTarget),
+    describeChange('expeditionFoodTarget', previous.mission.expeditionFoodTarget, next.mission.expeditionFoodTarget),
+    describeChange('expeditionBlockTarget', previous.mission.expeditionBlockTarget, next.mission.expeditionBlockTarget),
+    describeChange('diamondTarget', previous.mission.diamondTarget, next.mission.diamondTarget),
+    describeChange('obsidianTarget', previous.mission.obsidianTarget, next.mission.obsidianTarget),
+    describeChange('blazeRodTarget', previous.mission.blazeRodTarget, next.mission.blazeRodTarget),
+    describeChange('enderPearlTarget', previous.mission.enderPearlTarget, next.mission.enderPearlTarget),
+    describeChange('eyeOfEnderTarget', previous.mission.eyeOfEnderTarget, next.mission.eyeOfEnderTarget),
+    describeChange('endFightFoodTarget', previous.mission.endFightFoodTarget, next.mission.endFightFoodTarget),
+    describeChange('endFightBlockTarget', previous.mission.endFightBlockTarget, next.mission.endFightBlockTarget),
     describeChange('watchdogStuckMsOverride', previous.navigation.watchdogStuckMsOverride, next.navigation.watchdogStuckMsOverride),
     describeChange('localScanRadius', previous.navigation.localScanRadius, next.navigation.localScanRadius),
     describeChange('localSearchWaypoints', previous.navigation.localSearchWaypoints, next.navigation.localSearchWaypoints),
+    describeChange('localSearchMacroRings', previous.navigation.localSearchMacroRings, next.navigation.localSearchMacroRings),
   ].filter((item): item is string => Boolean(item))
 }

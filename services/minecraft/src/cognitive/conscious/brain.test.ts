@@ -1836,6 +1836,261 @@ inv;
     expect(brain.patternRuntime.get).toHaveBeenCalledWith('resource.collect_logs_local_scan')
   })
 
+  it('suppresses hunt-driven food scans when unsafe hunt pressure is active', () => {
+    const deps: any = createDeps('await chat("should not be used")')
+    const brain: any = new Brain(deps)
+    brain.patternRuntime.get = vi.fn((id: string) => id === 'survival.cover_heal_recover'
+      ? {
+          id: 'survival.cover_heal_recover',
+          title: 'Recover',
+          intent: 'Recover from danger',
+          whenToUse: [],
+          steps: [],
+          code: 'await skip()',
+          tags: [],
+        }
+      : id === 'resource.collect_food_local_scan'
+        ? {
+            id: 'resource.collect_food_local_scan',
+            title: 'Collect food',
+            intent: 'Collect food',
+            whenToUse: [],
+            steps: [],
+            code: 'await huntAnimals({ targetFood: 4 })',
+            tags: [],
+          }
+        : null)
+
+    const selected = brain.getDeterministicAutonomyTemplate({
+      mission: {
+        nextStepId: 'collect_food',
+        templatePatternId: 'resource.collect_food_local_scan',
+        foodStrategyHint: 'hunt_local_animals',
+      },
+      base: {
+        anchor: { x: 2, y: 64, z: -4 },
+        hasBed: false,
+        hasChest: false,
+        hasFurnace: false,
+        isReady: false,
+      },
+      survival: {
+        mode: 'stable',
+        nearbyHostiles: 2,
+        suggestedTemplates: [],
+        shouldReturnBase: false,
+      },
+      safety: {
+        status: 'recovering',
+        food: 8,
+        shouldPauseAutonomy: false,
+        deathLoopSuspected: false,
+        recentDamageAgeMs: 1200,
+      },
+      optimizer: {
+        failures: [{ id: 'unsafe_hunt_under_low_health' }],
+        templates: [],
+      },
+      strategy: {
+        selectedExperiment: null,
+      },
+    })
+
+    expect(selected?.patternId).toBe('survival.cover_heal_recover')
+    expect(brain.patternRuntime.get).toHaveBeenCalledWith('survival.cover_heal_recover')
+    expect(brain.patternRuntime.get).not.toHaveBeenCalledWith('resource.collect_food_local_scan')
+  })
+
+  it('keeps deterministic food scan available after a food-search dead end when the hint changed to a productive branch', () => {
+    const deps: any = createDeps('await chat("should not be used")')
+    const brain: any = new Brain(deps)
+    brain.patternRuntime.get = vi.fn((id: string) => id === 'resource.collect_food_local_scan'
+      ? {
+          id: 'resource.collect_food_local_scan',
+          title: 'Collect food',
+          intent: 'Collect food',
+          whenToUse: [],
+          steps: [],
+          code: 'await harvestCrops({ radius: 16 })',
+          tags: [],
+        }
+      : null)
+
+    const selected = brain.getDeterministicAutonomyTemplate({
+      mission: {
+        nextStepId: 'collect_food',
+        templatePatternId: 'resource.collect_food_local_scan',
+        foodStrategyHint: 'harvest_local_crops',
+        lastFailureReason: 'goToCoordinate: No waypoint found for food search',
+      },
+      base: {
+        anchor: { x: 0, y: 64, z: 0 },
+        hasBed: false,
+        hasChest: false,
+        hasFurnace: false,
+        isReady: false,
+      },
+      survival: {
+        mode: 'stable',
+        nearbyHostiles: 0,
+        suggestedTemplates: [],
+        shouldReturnBase: false,
+      },
+      safety: {
+        status: 'safe',
+        food: 7,
+        shouldPauseAutonomy: false,
+        deathLoopSuspected: false,
+        recentDamageAgeMs: null,
+      },
+      optimizer: {
+        failures: [{ id: 'food_search_dead_end' }],
+        templates: [],
+      },
+      strategy: {
+        selectedExperiment: null,
+      },
+    })
+
+    expect(selected?.patternId).toBe('resource.collect_food_local_scan')
+    expect(brain.patternRuntime.get).toHaveBeenCalledWith('resource.collect_food_local_scan')
+  })
+
+  it('redirects stuck food-search waypoint loops back to base instead of repeating the same scan template', () => {
+    const deps: any = createDeps('await chat("should not be used")')
+    const brain: any = new Brain(deps)
+    brain.patternRuntime.get = vi.fn((id: string) => id === 'survival.return_to_safe_base'
+      ? {
+          id: 'survival.return_to_safe_base',
+          title: 'Return to base',
+          intent: 'Bounded recovery back to the local anchor',
+          whenToUse: [],
+          steps: [],
+          code: 'await goToCoordinate({ x: 0, y: 64, z: 0, closeness: 3 })',
+          tags: [],
+        }
+      : id === 'resource.collect_food_local_scan'
+        ? {
+            id: 'resource.collect_food_local_scan',
+            title: 'Collect food',
+            intent: 'Collect food',
+            whenToUse: [],
+            steps: [],
+            code: 'await goToCoordinate({ x: 10, y: 64, z: 10, closeness: 2 })',
+            tags: [],
+          }
+        : null)
+
+    const selected = brain.getDeterministicAutonomyTemplate({
+      mission: {
+        nextStepId: 'secure_food_buffer',
+        templatePatternId: 'resource.collect_food_local_scan',
+        foodStrategyHint: 'search_local_food_waypoint',
+        lastFailureReason: 'goToCoordinate: Path was stopped [reason=interrupted]',
+      },
+      base: {
+        anchor: { x: 0, y: 64, z: 0 },
+        hasBed: true,
+        hasChest: true,
+        hasFurnace: true,
+        isReady: true,
+      },
+      survival: {
+        mode: 'stable',
+        nearbyHostiles: 0,
+        suggestedTemplates: [],
+        shouldReturnBase: false,
+      },
+      safety: {
+        status: 'safe',
+        food: 9,
+        shouldPauseAutonomy: false,
+        deathLoopSuspected: false,
+        recentDamageAgeMs: null,
+      },
+      watchdog: {
+        status: 'stuck',
+        queueStalled: true,
+      },
+      optimizer: {
+        failures: [{ id: 'action_timeout' }],
+        templates: [],
+      },
+      strategy: {
+        selectedExperiment: null,
+      },
+    })
+
+    expect(selected?.patternId).toBe('survival.return_to_safe_base')
+    expect(brain.patternRuntime.get).toHaveBeenCalledWith('survival.return_to_safe_base')
+    expect(brain.patternRuntime.get).not.toHaveBeenCalledWith('resource.collect_food_local_scan')
+  })
+
+  it('suppresses farm bootstrap food scans when farm setup is the active low-roi failure', () => {
+    const deps: any = createDeps('await chat("should not be used")')
+    const brain: any = new Brain(deps)
+    brain.patternRuntime.get = vi.fn((id: string) => id === 'survival.return_to_safe_base'
+      ? {
+          id: 'survival.return_to_safe_base',
+          title: 'Return base',
+          intent: 'Return to base',
+          whenToUse: [],
+          steps: [],
+          code: 'await goToCoordinate({ x: 0, y: 64, z: 0, closeness: 3 })',
+          tags: [],
+        }
+      : id === 'resource.collect_food_local_scan'
+        ? {
+            id: 'resource.collect_food_local_scan',
+            title: 'Collect food',
+            intent: 'Collect food',
+            whenToUse: [],
+            steps: [],
+            code: 'await setupWheatFarm({ x: 0, y: 64, z: 0 })',
+            tags: [],
+          }
+        : null)
+
+    const selected = brain.getDeterministicAutonomyTemplate({
+      mission: {
+        nextStepId: 'secure_food_buffer',
+        templatePatternId: 'resource.collect_food_local_scan',
+        foodStrategyHint: 'setup_local_wheat_farm',
+      },
+      base: {
+        anchor: { x: 0, y: 64, z: 0 },
+        hasBed: true,
+        hasChest: true,
+        hasFurnace: true,
+        isReady: true,
+      },
+      survival: {
+        mode: 'return_to_base',
+        nearbyHostiles: 0,
+        suggestedTemplates: ['survival.return_to_safe_base'],
+        shouldReturnBase: true,
+      },
+      safety: {
+        status: 'safe',
+        food: 10,
+        shouldPauseAutonomy: false,
+        deathLoopSuspected: false,
+        recentDamageAgeMs: null,
+      },
+      optimizer: {
+        failures: [{ id: 'farm_setup_low_roi' }],
+        templates: [],
+      },
+      strategy: {
+        selectedExperiment: null,
+      },
+    })
+
+    expect(selected?.patternId).toBe('survival.return_to_safe_base')
+    expect(brain.patternRuntime.get).toHaveBeenCalledWith('survival.return_to_safe_base')
+    expect(brain.patternRuntime.get).not.toHaveBeenCalledWith('resource.collect_food_local_scan')
+  })
+
   it('falls back to a secondary recovery template when the primary one is repeatedly failing', async () => {
     const deps: any = createDeps('await chat("should not be used")')
     const brain: any = new Brain(deps)
@@ -3233,6 +3488,53 @@ describe('brain control action queue', () => {
     expect(goToPlayerFailure).toBeUndefined()
   })
 
+  it('executeStopAction waits for the active action to drain before resolving', async () => {
+    const deps: any = createDeps('await skip()')
+    deps.taskExecutor.getAvailableActions = vi.fn(() => [createAsyncControlAction('goToPlayer')])
+
+    let rejectAction: ((err: Error) => void) | null = null
+    deps.taskExecutor.executeActionWithResult = vi.fn((action: any, cancellationToken?: any) => {
+      if (action.tool === 'goToPlayer') {
+        return new Promise((_resolve, reject) => {
+          rejectAction = reject
+          cancellationToken?.onCancelled(() => {
+            // Simulate a 50ms delay before the action actually rejects
+            setTimeout(() => reject(new ActionError('INTERRUPTED', 'cancelled by stop')), 50)
+          })
+        })
+      }
+      if (action.tool === 'stop')
+        return Promise.resolve('all actions stopped')
+      return Promise.resolve('ok')
+    })
+
+    const brain: any = new Brain(deps)
+    brain.enqueueEvent = vi.fn(async () => undefined)
+
+    const bot = { interrupt: vi.fn() }
+
+    await brain.enqueueControlAction(bot, {
+      tool: 'goToPlayer',
+      params: { player_name: 'Alex', closeness: 2 },
+    }, 1)
+
+    // Let the worker pick up the action
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(brain.activeControlAction).not.toBeNull()
+
+    let stopResolved = false
+    const stopPromise = brain.executeStopAction(bot, 2).then(() => { stopResolved = true })
+
+    // The action has a 50ms delay; at 10ms stop should still be waiting
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(stopResolved).toBe(false)
+
+    // After the action drains (~50ms), stop should resolve
+    await stopPromise
+    expect(stopResolved).toBe(true)
+    expect(brain.activeControlAction).toBeNull()
+  })
+
   it('cancels queued control actions when disconnected', async () => {
     const deps: any = createDeps('await skip()')
     deps.taskExecutor.getAvailableActions = vi.fn(() => [createAsyncControlAction('goToPlayer')])
@@ -3256,5 +3558,325 @@ describe('brain control action queue', () => {
     expect(cancelledEntry?.state).toBe('cancelled')
     expect(snapshot.actionQueue.counts.total).toBe(0)
     expect(deps.taskExecutor.executeActionWithResult).not.toHaveBeenCalled()
+  })
+})
+
+describe('brain food discovery reporting', () => {
+  it('reports low-yield crop outcomes back into food discovery memory', () => {
+    const brain: any = new Brain(createDeps('await skip()'))
+    const reportSpy = vi.spyOn(brain.discoveryService, 'reportFoodDiscovery').mockImplementation(() => {})
+
+    brain.runtimeMineflayer = {
+      bot: {
+        entity: {
+          position: { x: 3, y: 64, z: -2 },
+        },
+      },
+    }
+    brain.missionManager.getMission = vi.fn(() => ({
+      inventory: {
+        foodItems: 0,
+        cookedFoodItems: 0,
+        rawMeatItems: 0,
+        wheatSeeds: 2,
+        hoes: 1,
+      },
+    }))
+    brain.missionManager.getSafety = vi.fn(() => ({
+      health: 18,
+      food: 7,
+    }))
+    brain.pendingFoodStrategyExecutions.set(7, {
+      turnId: 7,
+      missionStep: 'collect_food',
+      strategy: 'harvest_local_crops',
+      reason: 'Test crop patch candidate.',
+      risk: 'low',
+      context: {
+        now: Date.now(),
+        health: 18,
+        food: 7,
+        safetyStatus: 'safe',
+        survivalMode: 'stable',
+        nearbyHostiles: 0,
+        isNight: false,
+        isNearBase: true,
+        distanceToBase: 0,
+        missionStep: 'collect_food',
+        lastFailureReason: null,
+        inventory: {
+          foodItems: 0,
+          cookedFoodItems: 0,
+          rawMeatItems: 0,
+          wheatSeeds: 2,
+          hoes: 1,
+          coal: 0,
+          furnaces: 0,
+          waterBuckets: 0,
+          breadCraftableCount: 0,
+          hasFurnaceSupport: false,
+        },
+        world: {
+          nearbyMatureCrops: 6,
+          nearbyPassiveAnimals: 0,
+        },
+        searchState: {
+          attempt: 1,
+          sweep: 0,
+          navFailureCount: 0,
+        },
+        strategy: {
+          foodBufferTarget: 6,
+          lowHealthThreshold: 8,
+          localSearchWaypoints: 4,
+          localScanRadius: 16,
+        },
+      },
+      discoveryDecision: {
+        domain: 'food',
+        mode: 'visible_local_scan',
+        selectedCandidate: {
+          id: 'mature_crop_patch:1:64:1',
+          domain: 'food',
+          kind: 'mature_crop_patch',
+          pos: { x: 1, y: 64, z: 1 },
+          distance: 2,
+          verticalDelta: 0,
+          estimatedYield: 6,
+          riskScore: 0,
+          reachabilityScore: 1,
+          memoryScore: 0,
+          totalScore: 20,
+          evidence: ['mature_crops=6'],
+        },
+        candidates: [],
+        navigationTarget: { x: 1, y: 64, z: 1 },
+        reason: 'Prefer crop patch.',
+        fallback: {
+          onNoCandidate: 'ring_expansion',
+          onInterrupted: 'anchor_reset',
+          onNoPath: 'anchor_reset',
+        },
+      },
+      startedAt: Date.now() - 1000,
+      healthBefore: 18,
+      foodBefore: 7,
+      inventoryBefore: {
+        foodItems: 0,
+        cookedFoodItems: 0,
+        rawMeatItems: 0,
+        wheatSeeds: 2,
+        hoes: 1,
+      },
+    })
+
+    brain.recordFoodStrategyResult(7, false, undefined, 'No mature crops found nearby to harvest')
+
+    expect(reportSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        domain: 'food',
+        health: 18,
+        food: 7,
+      }),
+      expect.objectContaining({
+        domain: 'food',
+      }),
+      expect.objectContaining({
+        ok: false,
+        failureType: 'low_yield',
+        yieldScore: 0,
+      }),
+    )
+  })
+})
+
+describe('brain resource discovery reporting', () => {
+  it('reports low-yield log discovery outcomes back into shared discovery memory', () => {
+    const brain: any = new Brain(createDeps('await skip()'))
+    const reportSpy = vi.spyOn(brain.discoveryService, 'report').mockImplementation(() => {})
+    brain.runtimeMineflayer = {
+      bot: {
+        entity: {
+          position: { x: 0, y: 64, z: 0 },
+        },
+      },
+    }
+    brain.missionManager.getSafety = vi.fn(() => ({
+      health: 20,
+      food: 18,
+    }))
+    brain.missionManager.getStrategy = vi.fn(() => ({
+      active: {
+        navigation: {
+          localScanRadius: 24,
+          localSearchWaypoints: 4,
+        },
+        survival: {
+          lowHealthThreshold: 8,
+        },
+      },
+    }))
+
+    brain.reportDeterministicResourceDiscovery({
+      resourceDomain: 'logs',
+      discoveryDecision: {
+        domain: 'logs',
+        mode: 'visible_local_scan',
+        selectedCandidate: {
+          id: 'visible_log_block:6:64:2',
+          domain: 'logs',
+          kind: 'visible_log_block',
+          pos: { x: 6, y: 64, z: 2 },
+          distance: 6,
+          verticalDelta: 0,
+          estimatedYield: 2,
+          riskScore: 0,
+          reachabilityScore: 1,
+          memoryScore: 0,
+          totalScore: 8,
+          evidence: ['visible_blocks=2'],
+        },
+        candidates: [],
+        navigationTarget: { x: 6, y: 64, z: 2 },
+        reason: 'Prefer visible logs.',
+        fallback: {
+          onNoCandidate: 'ring_expansion',
+          onInterrupted: 'anchor_reset',
+          onNoPath: 'anchor_reset',
+        },
+      },
+      lastFailureReason: null,
+    }, 'failure', 'gatherWood: Could not gather wood from any reachable nearby tree', [
+      {
+        action: { tool: 'gatherWood', params: {} },
+        ok: false,
+        result: { ok: false, collected: 0 },
+        error: 'Could not gather wood from any reachable nearby tree',
+      },
+    ])
+
+    expect(reportSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ domain: 'logs' }),
+      expect.objectContaining({ domain: 'logs' }),
+      expect.objectContaining({
+        ok: false,
+        failureType: 'low_yield',
+        yieldScore: 0,
+      }),
+    )
+  })
+
+  it('reports raw-iron navigation failures as failed routes', () => {
+    const brain: any = new Brain(createDeps('await skip()'))
+    const reportSpy = vi.spyOn(brain.discoveryService, 'report').mockImplementation(() => {})
+    brain.runtimeMineflayer = {
+      bot: {
+        entity: {
+          position: { x: 10, y: 64, z: 10 },
+        },
+      },
+    }
+    brain.missionManager.getSafety = vi.fn(() => ({
+      health: 20,
+      food: 18,
+    }))
+    brain.missionManager.getStrategy = vi.fn(() => ({
+      active: {
+        navigation: {
+          localScanRadius: 24,
+          localSearchWaypoints: 4,
+        },
+        survival: {
+          lowHealthThreshold: 8,
+        },
+      },
+    }))
+
+    brain.reportDeterministicResourceDiscovery({
+      resourceDomain: 'raw_iron',
+      discoveryDecision: {
+        domain: 'raw_iron',
+        mode: 'ring_expansion',
+        selectedCandidate: null,
+        candidates: [],
+        navigationTarget: { x: 18, y: 64, z: 18 },
+        reason: 'Expand iron search ring.',
+        fallback: {
+          onNoCandidate: 'ring_expansion',
+          onInterrupted: 'anchor_reset',
+          onNoPath: 'anchor_reset',
+        },
+      },
+      lastFailureReason: 'goToCoordinate: Path was stopped [reason=interrupted]',
+    }, 'failure', 'goToCoordinate: Path was stopped [reason=interrupted]', [])
+
+    expect(reportSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ domain: 'raw_iron' }),
+      expect.objectContaining({ domain: 'raw_iron' }),
+      expect.objectContaining({
+        ok: false,
+        failureType: 'interrupted',
+      }),
+    )
+  })
+
+  it('reports successful ring-expansion movement as no-candidate discovery progress', () => {
+    const brain: any = new Brain(createDeps('await skip()'))
+    const reportSpy = vi.spyOn(brain.discoveryService, 'report').mockImplementation(() => {})
+    brain.runtimeMineflayer = {
+      bot: {
+        entity: {
+          position: { x: 16, y: 64, z: 0 },
+        },
+      },
+    }
+    brain.missionManager.getSafety = vi.fn(() => ({
+      health: 20,
+      food: 18,
+    }))
+    brain.missionManager.getStrategy = vi.fn(() => ({
+      active: {
+        navigation: {
+          localScanRadius: 24,
+          localSearchWaypoints: 4,
+        },
+        survival: {
+          lowHealthThreshold: 8,
+        },
+      },
+    }))
+
+    brain.reportDeterministicResourceDiscovery({
+      resourceDomain: 'logs',
+      discoveryDecision: {
+        domain: 'logs',
+        mode: 'ring_expansion',
+        selectedCandidate: null,
+        candidates: [],
+        navigationTarget: { x: 16, y: 64, z: 0 },
+        reason: 'Expand wood search ring.',
+        fallback: {
+          onNoCandidate: 'ring_expansion',
+          onInterrupted: 'anchor_reset',
+          onNoPath: 'anchor_reset',
+        },
+      },
+      lastFailureReason: null,
+    }, 'success', 'goToCoordinate', [
+      {
+        action: { tool: 'goToCoordinate', params: { x: 16, y: 64, z: 0, closeness: 3 } },
+        ok: true,
+        result: { queued: true },
+      },
+    ])
+
+    expect(reportSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ domain: 'logs' }),
+      expect.objectContaining({ mode: 'ring_expansion' }),
+      expect.objectContaining({
+        ok: false,
+        failureType: 'no_candidate',
+      }),
+    )
   })
 })

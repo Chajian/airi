@@ -4,6 +4,8 @@ import type { Message } from '@xsai/shared-chat'
 import type { Action } from '../../libs/mineflayer/action'
 import type { TaskExecutor } from '../action/task-executor'
 import type { ActionInstruction } from '../action/types'
+import type { FoodPolicyContext, FoodRiskLevel, FoodStrategy } from '../autonomy/food-policy'
+import type { DiscoveryContext, DiscoveryDecision, DiscoveryOutcome, ResourceDomain } from '../discovery/types'
 import type { EventBus, TracedEvent } from '../event-bus'
 import type { PerceptionSignal } from '../perception/types/signals'
 import type { ReflexManager } from '../reflex/reflex-manager'
@@ -19,10 +21,14 @@ import { DebugService } from '../../debug'
 import { ActionError } from '../../utils/errors'
 import { BaseManager } from '../autonomy/base-manager'
 import { AutonomyDiagnosisManager } from '../autonomy/diagnosis-manager'
+import { computeFoodReward } from '../autonomy/food-policy'
+import { FoodPolicyStore } from '../autonomy/food-policy-store'
+import { FoodTrajectoryWriter } from '../autonomy/food-trajectory'
 import { LearningJournal } from '../autonomy/learning-journal'
 import { MissionManager } from '../autonomy/mission-manager'
 import { SurvivalManager } from '../autonomy/survival-manager'
 import { AUTONOMY_TICK_SOURCE_ID } from '../autonomy/types'
+import { DiscoveryService } from '../discovery/discovery-service'
 import {
 
   buildContextHistoryMessage,
@@ -205,6 +211,26 @@ interface ErrorBurstGuardState {
   triggeredAtTurnId: number
 }
 
+interface PendingFoodStrategyExecution {
+  turnId: number
+  missionStep: string
+  strategy: FoodStrategy
+  reason: string
+  risk: FoodRiskLevel
+  context: FoodPolicyContext
+  discoveryDecision?: DiscoveryDecision | null
+  startedAt: number
+  healthBefore: number
+  foodBefore: number
+  inventoryBefore: {
+    foodItems: number
+    cookedFoodItems: number
+    rawMeatItems: number
+    wheatSeeds: number
+    hoes: number
+  }
+}
+
 function truncateForPrompt(value: unknown, maxLength = 220): string {
   const normalized = typeof value === 'string' ? value : String(value ?? '')
   return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 1)}...`
@@ -307,11 +333,20 @@ export class Brain {
   private currentInputEnvelope: RuntimeInputEnvelope | null = null
   private readonly llmLogRuntime = createLlmLogRuntime(() => this.llmLogEntries)
   private readonly patternRuntime = createPatternRuntime(PATTERN_CATALOG)
-  private readonly missionManager = new MissionManager(config.auto.watchdogStuckMs)
+  private readonly foodPolicyStore = new FoodPolicyStore()
+  private readonly discoveryService = new DiscoveryService()
+  private readonly missionManager = new MissionManager(config.auto.watchdogStuckMs, {
+    foodPolicyStore: this.foodPolicyStore,
+    discoveryService: this.discoveryService,
+  })
+
   private readonly baseManager = new BaseManager()
   private readonly survivalManager = new SurvivalManager()
   private readonly diagnosisManager = new AutonomyDiagnosisManager()
   private readonly learningJournal = new LearningJournal()
+  private readonly foodTrajectoryWriter = new FoodTrajectoryWriter()
+  private readonly foodEpisodeId = `food-${Date.now()}`
+  private readonly pendingFoodStrategyExecutions = new Map<number, PendingFoodStrategyExecution>()
 
   // Context boundary state
   private archivedContexts: ArchivedContext[] = []
@@ -337,6 +372,8 @@ export class Brain {
   private readonly stopCancelledControlActionIds = new Set<number>()
   private actionQueueUpdatedAt = Date.now()
   private isActionWorkerRunning = false
+  private actionSlotDrainResolver: (() => void) | null = null
+  private actionSlotDrainTimeoutId: ReturnType<typeof setTimeout> | null = null
   private completedControlActionsSinceLastFeedback = 0
   private pendingDeterministicExecutorFeedback = false
   private noActionFollowupBudgetRemaining = NO_ACTION_FOLLOWUP_BUDGET_DEFAULT
@@ -351,6 +388,7 @@ export class Brain {
   private unsubscribeEventBus: (() => void) | null = null
   private onActionCompleted: ((...args: any[]) => void) | null = null
   private onActionFailed: ((...args: any[]) => void) | null = null
+  private onActionCancelled: ((...args: any[]) => void) | null = null
   private isAutonomyDiagnosisReflectionRunning = false
 
   constructor(private readonly deps: BrainDeps) {
@@ -382,6 +420,12 @@ export class Brain {
     this.onActionCompleted = async ({ action, result }: { action: ActionInstruction, result: unknown }) => {
       this.deps.logger.log('INFO', `Brain: Action completed: ${action.tool}`)
       this.missionManager.noteActionSuccess(action.tool)
+      const foodActionTurnId = this.activeControlAction?.sourceTurnId
+      if (typeof foodActionTurnId === 'number') {
+        const pendingFood = this.pendingFoodStrategyExecutions.get(foodActionTurnId)
+        if (pendingFood && this.matchesFoodStrategyAction(pendingFood.strategy, action))
+          this.recordFoodStrategyResult(foodActionTurnId, true, result, null)
+      }
       this.appendLlmLog({
         turnId: this.turnCounter,
         kind: 'feedback',
@@ -429,6 +473,12 @@ export class Brain {
     this.onActionFailed = async ({ action, error }: { action: ActionInstruction, error: Error }) => {
       this.deps.logger.withError(error).warn(`Brain: Action failed: ${action.tool}`)
       this.missionManager.noteActionFailure(action.tool, error?.message || String(error))
+      const foodActionTurnId = this.activeControlAction?.sourceTurnId
+      if (typeof foodActionTurnId === 'number') {
+        const pendingFood = this.pendingFoodStrategyExecutions.get(foodActionTurnId)
+        if (pendingFood && this.matchesFoodStrategyAction(pendingFood.strategy, action))
+          this.recordFoodStrategyResult(foodActionTurnId, false, undefined, error?.message || String(error))
+      }
       this.appendLlmLog({
         turnId: this.turnCounter,
         kind: 'feedback',
@@ -443,6 +493,31 @@ export class Brain {
       })
     }
     this.deps.taskExecutor.on('action:failed', this.onActionFailed)
+
+    this.onActionCancelled = async ({ action, error }: { action: ActionInstruction, error: Error }) => {
+      const errorMessage = error?.message || 'cancelled'
+      this.deps.logger.withError(error).warn(`Brain: Action cancelled: ${action.tool}`)
+      this.missionManager.noteActionFailure(action.tool, errorMessage)
+      const foodActionTurnId = this.activeControlAction?.sourceTurnId
+      if (typeof foodActionTurnId === 'number') {
+        const pendingFood = this.pendingFoodStrategyExecutions.get(foodActionTurnId)
+        if (pendingFood && this.matchesFoodStrategyAction(pendingFood.strategy, action))
+          this.recordFoodStrategyResult(foodActionTurnId, false, undefined, errorMessage)
+      }
+      this.appendLlmLog({
+        turnId: this.turnCounter,
+        kind: 'feedback',
+        eventType: 'feedback',
+        sourceType: 'system',
+        sourceId: 'executor',
+        tags: ['feedback', 'cancelled', action.tool],
+        text: `Action cancelled: ${action.tool}: ${errorMessage}`,
+        metadata: {
+          params: action.params,
+        },
+      })
+    }
+    this.deps.taskExecutor.on('action:cancelled', this.onActionCancelled)
 
     this.deps.logger.log('INFO', 'Brain: Online.')
   }
@@ -460,9 +535,14 @@ export class Brain {
       this.deps.taskExecutor.off('action:failed', this.onActionFailed)
       this.onActionFailed = null
     }
+    if (this.onActionCancelled) {
+      this.deps.taskExecutor.off('action:cancelled', this.onActionCancelled)
+      this.onActionCancelled = null
+    }
     this.currentCancellationToken?.cancel()
     this.clearPendingControlActions('cancelled')
     this.activeControlAction = null
+    this.resolveActionSlotDrain()
     this.stopCancelledControlActionIds.clear()
     this.touchActionQueue()
     this.queue.length = 0
@@ -472,6 +552,7 @@ export class Brain {
     this.archivedContexts.length = 0
     this.pendingControlActions.length = 0
     this.recentControlActions.length = 0
+    this.pendingFoodStrategyExecutions.clear()
     this.consecutiveAuthErrors = 0
     this.runtimeMineflayer = null
   }
@@ -878,6 +959,8 @@ export class Brain {
       templatePatternId: string | null
       nextStepId?: string | null
       lastFailureReason?: string | null
+      foodStrategyHint?: FoodStrategy | null
+      foodPressureLevel?: 'low' | 'medium' | 'high'
     }
     base?: {
       anchor: null | { x: number, y: number, z: number }
@@ -936,6 +1019,24 @@ export class Brain {
     const shelterRecoveryAnchored = survival.mode === 'shelter_recovery' && Boolean(base.anchor)
     const shelterTemplateSuggested = shelterRecoveryAnchored
       && survival.suggestedTemplates.includes('base.basic_shelter_setup')
+    const urgentFoodTemplateNeeded = mission?.nextStepId === 'collect_food'
+      || mission?.nextStepId === 'eat_food'
+      || mission?.nextStepId === 'secure_food_buffer'
+      || (safety.food ?? 20) <= 12
+    const foodStrategyHint = mission?.templatePatternId === 'resource.collect_food_local_scan'
+      ? mission.foodStrategyHint ?? null
+      : null
+    const unsafeHuntSuppressed = selectedFailure === 'unsafe_hunt_under_low_health'
+      && foodStrategyHint === 'hunt_local_animals'
+      && (safety.status !== 'safe' || (safety.food ?? 20) <= 12 || (survival.nearbyHostiles ?? 0) > 0)
+    const foodWatchdogStuck = mission?.templatePatternId === 'resource.collect_food_local_scan'
+      && (watchdog.status === 'stuck' || watchdog.queueStalled === true)
+    const deadEndSearchSuppressed = selectedFailure === 'food_search_dead_end'
+      && (foodStrategyHint === 'search_local_food_waypoint' || foodStrategyHint === 'reset_food_search')
+    const stuckFoodSearchSuppressed = foodWatchdogStuck
+      && (foodStrategyHint === 'search_local_food_waypoint' || foodStrategyHint === 'reset_food_search')
+    const farmSetupSuppressed = selectedFailure === 'farm_setup_low_roi'
+      && foodStrategyHint === 'setup_local_wheat_farm'
 
     if (shelterTemplateSuggested && this.canUseDeterministicTemplate('base.basic_shelter_setup', bot, base, survival)) {
       const shelterPattern = this.patternRuntime.get('base.basic_shelter_setup')
@@ -953,8 +1054,13 @@ export class Brain {
     const pushCandidate = (patternId: string | null | undefined, kind: 'mission' | 'safety', priority: number) => {
       if (!patternId)
         return
-      if (candidates.some(candidate => candidate.patternId === patternId))
+      const existing = candidates.find(candidate => candidate.patternId === patternId)
+      if (existing) {
+        existing.priority = Math.max(existing.priority, priority)
+        if (kind === 'safety')
+          existing.kind = 'safety'
         return
+      }
       candidates.push({ patternId, kind, priority })
     }
 
@@ -974,16 +1080,32 @@ export class Brain {
     else if (safety.status !== 'safe' && (safety.recentDamageAgeMs !== null || selectedFailure === 'critical_damage_pressure')) {
       pushCandidate('survival.cover_heal_recover', 'safety', 100)
     }
+    if (selectedFailure === 'unsafe_hunt_under_low_health') {
+      pushCandidate('survival.cover_heal_recover', 'safety', 115)
+      if (base.anchor)
+        pushCandidate('survival.return_to_safe_base', 'safety', 104)
+    }
+    if (stuckFoodSearchSuppressed) {
+      pushCandidate('survival.cover_heal_recover', 'safety', 118)
+      if (base.anchor)
+        pushCandidate('survival.return_to_safe_base', 'safety', 132)
+    }
 
-    if (!safety.shouldPauseAutonomy && mission?.templatePatternId && !shelterRecoveryAnchored)
+    if (
+      !safety.shouldPauseAutonomy
+      && mission?.templatePatternId
+      && !shelterRecoveryAnchored
+      && (mission.templatePatternId !== 'resource.collect_food_local_scan' || !unsafeHuntSuppressed && !deadEndSearchSuppressed && !stuckFoodSearchSuppressed && !farmSetupSuppressed)
+    ) {
       pushCandidate(mission.templatePatternId, 'mission', 70)
+    }
 
-    const urgentFoodTemplateNeeded = mission?.nextStepId === 'collect_food'
-      || mission?.nextStepId === 'eat_food'
-      || mission?.nextStepId === 'secure_food_buffer'
-      || (safety.food ?? 20) <= 12
     if (selectedFailure === 'food_insecurity' && urgentFoodTemplateNeeded)
       pushCandidate('resource.collect_food_local_scan', 'mission', 65)
+    if (selectedFailure === 'food_search_dead_end' && urgentFoodTemplateNeeded && !deadEndSearchSuppressed)
+      pushCandidate('resource.collect_food_local_scan', 'mission', 82)
+    if (selectedFailure === 'farm_setup_low_roi' && urgentFoodTemplateNeeded && !farmSetupSuppressed)
+      pushCandidate('resource.collect_food_local_scan', 'mission', 72)
 
     const logMissionStuck = mission?.nextStepId === 'collect_logs' && (watchdog.status === 'stuck' || watchdog.queueStalled === true)
     if (!shelterRecoveryAnchored && (logMissionStuck || immediateLogSearchDeadEnd || (selectedFailure === 'resource_scan_dead_end' && hasActiveMissionFailure))) {
@@ -1006,6 +1128,8 @@ export class Brain {
       .map((candidate) => {
         const performance = templatePerformance.get(candidate.patternId)
         const executable = this.canUseDeterministicTemplate(candidate.patternId, bot, base, survival)
+        const suppressFoodTemplate = candidate.patternId === 'resource.collect_food_local_scan'
+          && (unsafeHuntSuppressed || deadEndSearchSuppressed || stuckFoodSearchSuppressed || farmSetupSuppressed)
         const rawBlocked = performance
           ? (
               (performance.runs >= 2 && performance.failures >= 2 && performance.successes === 0)
@@ -1014,11 +1138,16 @@ export class Brain {
           : false
         const blocked = shelterRecoveryAnchored && candidate.patternId === 'base.basic_shelter_setup'
           ? false
-          : rawBlocked
+          : rawBlocked || suppressFoodTemplate
         const score = candidate.priority
           + (performance ? performance.successes * 8 : 0)
           + (performance?.lastOutcome === 'success' ? 8 : 0)
           + (performance?.lastOutcome === 'neutral' && candidate.kind === 'safety' ? 2 : 0)
+          + (selectedFailure === 'food_search_dead_end'
+            && candidate.patternId === 'resource.collect_food_local_scan'
+            && !deadEndSearchSuppressed
+            ? 14
+            : 0)
           - (performance ? performance.failures * 15 : 0)
           - (performance?.lastOutcome === 'failure' ? 20 : 0)
         return {
@@ -2027,6 +2156,44 @@ export class Brain {
 
   private touchActionQueue(): void {
     this.actionQueueUpdatedAt = Date.now()
+    if (this.activeControlAction === null) {
+      this.resolveActionSlotDrain()
+    }
+  }
+
+  private resolveActionSlotDrain(): void {
+    if (this.actionSlotDrainResolver) {
+      const resolve = this.actionSlotDrainResolver
+      this.actionSlotDrainResolver = null
+      this.clearActionSlotDrainTimeout()
+      resolve()
+    }
+  }
+
+  private clearActionSlotDrainTimeout(): void {
+    if (this.actionSlotDrainTimeoutId !== null) {
+      clearTimeout(this.actionSlotDrainTimeoutId)
+      this.actionSlotDrainTimeoutId = null
+    }
+  }
+
+  private waitForActionSlotEmpty(timeoutMs: number): Promise<void> {
+    if (this.activeControlAction === null)
+      return Promise.resolve()
+
+    // Reentrant: resolve any outstanding drain promise before replacing
+    if (this.actionSlotDrainResolver) {
+      this.actionSlotDrainResolver()
+      this.clearActionSlotDrainTimeout()
+    }
+
+    return new Promise<void>((resolve) => {
+      this.actionSlotDrainResolver = resolve
+      this.actionSlotDrainTimeoutId = setTimeout(() => {
+        this.deps.logger.warn('Brain: action slot drain timed out, proceeding anyway')
+        this.resolveActionSlotDrain()
+      }, timeoutMs)
+    })
   }
 
   private cloneActionParams(params: Record<string, unknown>): Record<string, unknown> {
@@ -2477,6 +2644,11 @@ export class Brain {
       this.deps.logger.withError(err as Error).warn('Brain: Failed to interrupt mineflayer during stop')
     }
 
+    if (this.activeControlAction !== null) {
+      this.deps.logger.log('INFO', `Brain: waiting for active action #${cancelledActiveActionId} to drain`)
+      await this.waitForActionSlotEmpty(5000)
+    }
+
     this.completedControlActionsSinceLastFeedback = 0
 
     this.appendLlmLog({
@@ -2733,6 +2905,379 @@ export class Brain {
 
   // --- Cognitive Cycle ---
 
+  private trackFoodStrategySelection(
+    turnId: number,
+    mission: NonNullable<ReturnType<MissionManager['getMission']>>,
+  ): void {
+    if (mission.templatePatternId !== 'resource.collect_food_local_scan' || !mission.foodStrategyHint || !mission.foodPolicyContext)
+      return
+
+    const selectedCandidate = mission.foodStrategyCandidates?.find(candidate => candidate.strategy === mission.foodStrategyHint)
+    const risk = selectedCandidate?.risk ?? 'low'
+    const reason = selectedCandidate?.rationale ?? `Follow the mission food strategy hint: ${mission.foodStrategyHint}.`
+
+    this.learningJournal.record({
+      type: 'food_strategy_selected',
+      at: Date.now(),
+      turnId,
+      missionStep: mission.nextStepId,
+      strategy: mission.foodStrategyHint,
+      risk,
+      reason,
+      health: mission.foodPolicyContext.health,
+      food: mission.foodPolicyContext.food,
+      nearbyHostiles: mission.foodPolicyContext.nearbyHostiles,
+      candidates: (mission.foodStrategyCandidates ?? []).map(candidate => ({
+        strategy: candidate.strategy,
+        score: candidate.score,
+        risk: candidate.risk,
+      })),
+    })
+
+    this.pendingFoodStrategyExecutions.set(turnId, {
+      turnId,
+      missionStep: mission.nextStepId,
+      strategy: mission.foodStrategyHint,
+      reason,
+      risk,
+      context: mission.foodPolicyContext,
+      discoveryDecision: mission.discoveryDecision,
+      startedAt: Date.now(),
+      healthBefore: mission.foodPolicyContext.health,
+      foodBefore: mission.foodPolicyContext.food,
+      inventoryBefore: {
+        foodItems: mission.inventory.foodItems,
+        cookedFoodItems: mission.inventory.cookedFoodItems,
+        rawMeatItems: mission.inventory.rawMeatItems,
+        wheatSeeds: mission.inventory.wheatSeeds,
+        hoes: mission.inventory.hoes,
+      },
+    })
+  }
+
+  private getNumericResultField(result: unknown, key: string): number {
+    if (!result || typeof result !== 'object')
+      return 0
+
+    const value = (result as Record<string, unknown>)[key]
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0
+  }
+
+  private matchesFoodStrategyAction(strategy: FoodStrategy, action: ActionInstruction): boolean {
+    switch (strategy) {
+      case 'cook_inventory':
+        return action.tool === 'smeltItem'
+          || (action.tool === 'craftRecipe' && action.params?.recipe_name === 'bread')
+      case 'harvest_local_crops':
+        return action.tool === 'harvestCrops'
+      case 'hunt_local_animals':
+        return action.tool === 'huntAnimals'
+      case 'setup_local_wheat_farm':
+        return action.tool === 'setupWheatFarm'
+      case 'search_local_food_waypoint':
+      case 'reset_food_search':
+        return action.tool === 'goToCoordinate'
+      case 'skip':
+        return action.tool === 'skip'
+      default:
+        return false
+    }
+  }
+
+  private getFoodStrategyCooldownMs(strategy: FoodStrategy, error: null | string): number {
+    const normalizedError = error?.toLowerCase() ?? ''
+    switch (strategy) {
+      case 'harvest_local_crops':
+        return normalizedError.includes('no mature crops') ? 30_000 : 20_000
+      case 'hunt_local_animals':
+        return normalizedError.includes('unsafe') ? 90_000 : 45_000
+      case 'setup_local_wheat_farm':
+        return 180_000
+      case 'cook_inventory':
+        return 30_000
+      case 'search_local_food_waypoint':
+      case 'reset_food_search':
+        return 15_000
+      case 'skip':
+        return 5_000
+      default:
+        return 30_000
+    }
+  }
+
+  private classifyFoodDiscoveryFailureType(
+    strategy: FoodStrategy,
+    ok: boolean,
+    error: null | string,
+    yieldScore: number,
+  ): null | 'no_candidate' | 'interrupted' | 'no_path' | 'timeout' | 'low_yield' {
+    const normalizedError = error?.toLowerCase() ?? ''
+    if (normalizedError.includes('interrupted'))
+      return 'interrupted'
+    if (normalizedError.includes('no path') || normalizedError.includes('nopath'))
+      return 'no_path'
+    if (normalizedError.includes('timeout') || normalizedError.includes('stagnation'))
+      return 'timeout'
+
+    const isSearchStrategy = strategy === 'search_local_food_waypoint' || strategy === 'reset_food_search'
+    if (isSearchStrategy && yieldScore <= 0)
+      return 'no_candidate'
+
+    const isYieldStrategy = strategy === 'harvest_local_crops' || strategy === 'hunt_local_animals'
+    if ((!ok || yieldScore <= 0) && isYieldStrategy)
+      return 'low_yield'
+
+    return null
+  }
+
+  private buildDiscoveryContext(
+    domain: ResourceDomain,
+    mission: NonNullable<ReturnType<MissionManager['getMission']>>,
+  ): DiscoveryContext {
+    const safety = this.missionManager.getSafety()
+    const strategy = this.missionManager.getStrategy()
+    const botPos = this.runtimeMineflayer?.bot?.entity?.position
+      ? {
+          x: this.runtimeMineflayer.bot.entity.position.x,
+          y: this.runtimeMineflayer.bot.entity.position.y,
+          z: this.runtimeMineflayer.bot.entity.position.z,
+        }
+      : { x: 0, y: 64, z: 0 }
+
+    return {
+      now: Date.now(),
+      domain,
+      botPos,
+      anchorPos: mission.discoveryDecision?.navigationTarget ?? botPos,
+      health: safety.health,
+      food: safety.food,
+      nearbyHostiles: 0,
+      lastFailureReason: mission.lastFailureReason,
+      strategy: {
+        localScanRadius: strategy.active.navigation.localScanRadius,
+        searchBudget: strategy.active.navigation.localSearchWaypoints,
+        lowHealthThreshold: strategy.active.survival.lowHealthThreshold,
+      },
+    }
+  }
+
+  private classifyDiscoveryFailureFromDetail(detail: string): DiscoveryOutcome['failureType'] {
+    const normalized = detail.toLowerCase()
+    if (normalized.includes('interrupted'))
+      return 'interrupted'
+    if (normalized.includes('no path') || normalized.includes('nopath'))
+      return 'no_path'
+    if (normalized.includes('timeout') || normalized.includes('stagnation'))
+      return 'timeout'
+    return null
+  }
+
+  private reportDeterministicResourceDiscovery(
+    mission: NonNullable<ReturnType<MissionManager['getMission']>>,
+    outcome: 'success' | 'failure' | 'neutral',
+    detail: string,
+    actions: Array<{ action: ActionInstruction, ok: boolean, result?: unknown, error?: string }>,
+  ): void {
+    const domain = mission.resourceDomain
+    const decision = mission.discoveryDecision
+    if (!decision || !domain || (domain !== 'logs' && domain !== 'raw_iron'))
+      return
+
+    const failureTypeFromDetail = this.classifyDiscoveryFailureFromDetail(detail)
+
+    const yieldScore = Math.max(
+      0,
+      ...actions.map(item => this.getNumericResultField(item.result, 'collected')),
+    )
+    const noActions = actions.length === 0 || actions.every(item => item.action.tool === 'skip')
+    const onlyMovement = actions.length > 0 && actions.every(item => item.action.tool === 'goToCoordinate')
+    const ok = outcome === 'success' && yieldScore > 0
+    const failureType = failureTypeFromDetail
+      ?? (
+        !ok
+          ? (
+              noActions || onlyMovement
+                ? 'no_candidate'
+                : decision.mode === 'visible_local_scan'
+                  ? 'low_yield'
+                  : null
+            )
+          : (
+              (decision.mode === 'ring_expansion' || decision.mode === 'anchor_reset') && onlyMovement
+                ? 'no_candidate'
+                : null
+            )
+      )
+
+    if (decision.mode !== 'visible_local_scan' && !failureType)
+      return
+
+    this.discoveryService.report(
+      this.buildDiscoveryContext(domain, mission),
+      decision,
+      {
+        candidateId: decision.selectedCandidate?.id ?? null,
+        ok,
+        failureType,
+        yieldScore,
+        durationMs: 0,
+      },
+    )
+  }
+
+  private recordFoodStrategyResult(
+    turnId: number,
+    ok: boolean,
+    actionResult?: unknown,
+    error?: null | string,
+  ): void {
+    const pending = this.pendingFoodStrategyExecutions.get(turnId)
+    if (!pending)
+      return
+
+    const missionAfter = this.missionManager.getMission()
+    const safetyAfter = this.missionManager.getSafety()
+    const afterInventory = missionAfter?.inventory ?? {
+      foodItems: pending.inventoryBefore.foodItems,
+      cookedFoodItems: pending.inventoryBefore.cookedFoodItems,
+      rawMeatItems: pending.inventoryBefore.rawMeatItems,
+      wheatSeeds: pending.inventoryBefore.wheatSeeds,
+      hoes: pending.inventoryBefore.hoes,
+    }
+    const durationMs = Date.now() - pending.startedAt
+    const directFoodDelta = afterInventory.foodItems - pending.inventoryBefore.foodItems
+    const cookedFoodDelta = afterInventory.cookedFoodItems - pending.inventoryBefore.cookedFoodItems
+    const rawFoodDelta = afterInventory.rawMeatItems - pending.inventoryBefore.rawMeatItems
+    const seedDelta = afterInventory.wheatSeeds - pending.inventoryBefore.wheatSeeds
+    const hoeDelta = afterInventory.hoes - pending.inventoryBefore.hoes
+    const tilesPlanted = this.getNumericResultField(actionResult, 'tilesPlanted')
+    const cropsHarvested = this.getNumericResultField(actionResult, 'collected')
+    const replanted = this.getNumericResultField(actionResult, 'replanted')
+    const animalsKilled = this.getNumericResultField(actionResult, 'animalsKilled')
+    const damageTaken = Math.max(0, pending.healthBefore - safetyAfter.health)
+    const yieldScore = Math.max(
+      directFoodDelta,
+      cookedFoodDelta,
+      rawFoodDelta,
+      cropsHarvested,
+      animalsKilled,
+      tilesPlanted,
+    )
+    const rewardDelta = computeFoodReward({
+      strategy: pending.strategy,
+      ok,
+      durationMs,
+      healthBefore: pending.healthBefore,
+      healthAfter: safetyAfter.health,
+      foodBefore: pending.foodBefore,
+      foodAfter: safetyAfter.food,
+      directFoodDelta,
+      cookedFoodDelta,
+      rawFoodDelta,
+      seedDelta,
+      tilesPlanted,
+      damageTaken,
+      risk: pending.risk,
+    })
+
+    this.learningJournal.record({
+      type: 'food_strategy_result',
+      at: Date.now(),
+      turnId,
+      missionStep: pending.missionStep,
+      strategy: pending.strategy,
+      ok,
+      durationMs,
+      error: error ?? null,
+      directFoodDelta,
+      cookedFoodDelta,
+      rawFoodDelta,
+      seedDelta,
+      tilesPlanted,
+      animalsKilled,
+      cropsHarvested,
+      damageTaken,
+      rewardDelta,
+    })
+
+    const trajectoryRecord = {
+      episodeId: this.foodEpisodeId,
+      turnId,
+      at: Date.now(),
+      missionStep: pending.missionStep,
+      strategy: pending.strategy,
+      reason: pending.reason,
+      context: pending.context,
+      outcome: {
+        ok,
+        durationMs,
+        error: error ?? null,
+        healthBefore: pending.healthBefore,
+        healthAfter: safetyAfter.health,
+        foodBefore: pending.foodBefore,
+        foodAfter: safetyAfter.food,
+        directFoodDelta,
+        cookedFoodDelta,
+        rawFoodDelta,
+        seedDelta,
+        hoeDelta,
+        tilesPlanted,
+        replanted,
+        animalsKilled,
+        cropsHarvested,
+        damageTaken,
+        rewardDelta,
+      },
+    } as const
+
+    this.foodTrajectoryWriter.record(trajectoryRecord)
+    this.foodPolicyStore.record(trajectoryRecord)
+    if (pending.discoveryDecision?.domain === 'food') {
+      const failureType = this.classifyFoodDiscoveryFailureType(pending.strategy, ok, error ?? null, yieldScore)
+      const isNavigationStrategy = pending.strategy === 'search_local_food_waypoint' || pending.strategy === 'reset_food_search'
+      if (!isNavigationStrategy || failureType) {
+        this.discoveryService.reportFoodDiscovery({
+          now: Date.now(),
+          domain: 'food',
+          botPos: this.runtimeMineflayer?.bot?.entity?.position
+            ? {
+                x: this.runtimeMineflayer.bot.entity.position.x,
+                y: this.runtimeMineflayer.bot.entity.position.y,
+                z: this.runtimeMineflayer.bot.entity.position.z,
+              }
+            : { x: 0, y: 64, z: 0 },
+          anchorPos: pending.discoveryDecision.navigationTarget ?? null,
+          health: safetyAfter.health,
+          food: safetyAfter.food,
+          nearbyHostiles: pending.context.nearbyHostiles,
+          lastFailureReason: error ?? null,
+          strategy: {
+            localScanRadius: pending.context.strategy.localScanRadius,
+            searchBudget: pending.context.strategy.localSearchWaypoints,
+            lowHealthThreshold: pending.context.strategy.lowHealthThreshold,
+          },
+        }, pending.discoveryDecision, {
+          candidateId: pending.discoveryDecision.selectedCandidate?.id ?? null,
+          ok,
+          failureType,
+          yieldScore,
+          durationMs,
+        })
+      }
+    }
+    if (ok) {
+      this.foodPolicyStore.clearCooldown(pending.strategy)
+    }
+    else {
+      this.foodPolicyStore.coolDown(
+        pending.strategy,
+        Date.now() + this.getFoodStrategyCooldownMs(pending.strategy, error ?? null),
+        error ?? 'food strategy failed',
+      )
+    }
+    this.pendingFoodStrategyExecutions.delete(turnId)
+  }
+
   private async processEvent(bot: MineflayerWithAgents, event: BotEvent): Promise<void> {
     if (this.paused) {
       this.appendLlmLog({
@@ -2817,6 +3362,8 @@ export class Brain {
           survival: survivalState,
         })
       : null
+    if (deterministicTemplate?.patternId === 'resource.collect_food_local_scan')
+      this.trackFoodStrategySelection(turnId, missionContext.mission)
     if (shouldUseDeterministicTemplate) {
       this.deps.logger.withFields({
         eventType: event.type,
@@ -3269,6 +3816,19 @@ export class Brain {
           missionStep: missionContext.mission.nextStepId,
           rewardTotal,
         })
+        if (deterministicTemplate.patternId === 'resource.collect_food_local_scan') {
+          const pendingFood = this.pendingFoodStrategyExecutions.get(turnId)
+          if (pendingFood) {
+            const matchedFoodAction = runResult.actions.some(item => this.matchesFoodStrategyAction(pendingFood.strategy, item.action))
+            if (pendingFood.strategy === 'skip' || runResult.actions.length === 0 || runResult.actions.every(item => item.action.tool === 'skip')) {
+              this.recordFoodStrategyResult(turnId, outcome !== 'failure', undefined, outcome === 'failure' ? detail : null)
+            }
+            else if (!matchedFoodAction) {
+              this.recordFoodStrategyResult(turnId, false, undefined, `Food strategy ${pendingFood.strategy} did not dispatch a matching action.`)
+            }
+          }
+        }
+        this.reportDeterministicResourceDiscovery(missionContext.mission, outcome, detail, runResult.actions)
         this.pendingDeterministicExecutorFeedback = hasExecutableAction
       }
       this.updateErrorBurstGuardCompletion(
@@ -3356,6 +3916,9 @@ export class Brain {
           missionStep: missionContext.mission.nextStepId,
           rewardTotal,
         })
+        if (deterministicTemplate.patternId === 'resource.collect_food_local_scan')
+          this.recordFoodStrategyResult(turnId, false, undefined, toErrorMessage(err))
+        this.reportDeterministicResourceDiscovery(missionContext.mission, 'failure', toErrorMessage(err), [])
       }
       this.deps.logger.withError(err).error('Brain: Failed to execute decision')
       this.appendLlmLog({
@@ -3480,6 +4043,16 @@ export class Brain {
       parts.push(`[MISSION] stage=${mission.stage}; objective=${mission.objective}; nextStep=${mission.nextStepId}; detail=${mission.nextStep}; reason=${mission.reason}; lastProgress=${Date.now() - mission.lastProgressAt}ms ago via ${mission.lastProgressReason}`)
       if (mission.templatePatternId) {
         parts.push(`[MISSION] templatePatternId=${mission.templatePatternId}; instruction=Use patterns.get(mission.templatePatternId) and follow it closely on autonomy ticks.`)
+      }
+      if (mission.foodStrategyHint) {
+        parts.push(`[MISSION] foodStrategyHint=${mission.foodStrategyHint}; foodPressure=${mission.foodPressureLevel ?? 'unknown'}; infrastructureReady=${mission.foodInfrastructureReady ?? false}`)
+      }
+      if (mission.foodStrategyCandidates && mission.foodStrategyCandidates.length > 0) {
+        const foodCandidates = mission.foodStrategyCandidates
+          .slice(0, 3)
+          .map(candidate => `${candidate.strategy}:${candidate.risk}:${candidate.score}`)
+          .join(' | ')
+        parts.push(`[MISSION] foodStrategyCandidates=${foodCandidates}`)
       }
       if (mission.lastFailureReason) {
         parts.push(`[MISSION] lastFailure=${truncateForPrompt(mission.lastFailureReason, 180)}`)

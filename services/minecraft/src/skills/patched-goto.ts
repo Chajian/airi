@@ -218,6 +218,7 @@ export function patchedGoto(
         return
       settled = true
       cleanup()
+      suppressNextPathStop(bot)
       // Resolve on next tick to let pathfinder clean up
       setTimeout(() => resolve(result), 0)
     }
@@ -240,6 +241,9 @@ export function patchedGoto(
     // --- Event handlers ---
 
     function onGoalReached() {
+      const elapsedMs = Date.now() - startTime
+      const currentPos = vecToCoord(bot.entity.position)
+      logger.withFields({ elapsedMs, currentPos, distanceTraveled: startPos.distanceTo(bot.entity.position) }).log('Navigation goal_reached')
       settle(buildResult(true, 'success', 'Reached the goal'))
     }
 
@@ -251,6 +255,7 @@ export function patchedGoto(
         currentEstimatedMs = estimatePathTimeMs(results.path)
         currentTimeoutMs = computeTimeoutFromEta(currentEstimatedMs)
         currentPathCost = results.cost
+        logger.withFields({ status: results.status, pathLen: results.path.length, cost: results.cost, etaMs: currentEstimatedMs, timeoutMs: currentTimeoutMs, currentPos: vecToCoord(bot.entity.position) }).log('Navigation path_update')
         resetTimeout()
       }
 
@@ -281,6 +286,9 @@ export function patchedGoto(
         return
       }
 
+      const elapsedMs = Date.now() - startTime
+      const currentPos = vecToCoord(bot.entity.position)
+      logger.withFields({ elapsedMs, currentPos, sawPathUpdate, stagnantTicks }).log('Navigation path_stop (interrupted)')
       settle(buildResult(false, 'interrupted', 'Path was stopped'))
     }
 
@@ -313,6 +321,8 @@ export function patchedGoto(
       // Notify callback
       options.onProgress?.(progressInfo)
 
+      logger.withFields({ pos: progressInfo.currentPos, distToTarget: progressInfo.distanceToTarget, moved: Math.round(movedSinceLastTick * 10) / 10, stagnantTicks, elapsedMs: progressInfo.elapsedMs }).log('Navigation progress')
+
       // Check stagnation limit
       if (stagnantTicks >= MAX_STAGNANT_TICKS) {
         logger.withFields({ stagnantTicks, pos: vecToCoord(currentPos) }).log('Pathfinding stagnation detected')
@@ -338,6 +348,9 @@ export function patchedGoto(
     progressTimer = setInterval(checkProgress, PROGRESS_INTERVAL_MS)
 
     // Kick off pathfinding
+    const goalPos = goal && typeof goal.x === 'number' ? { x: goal.x, y: goal.y, z: goal.z } : null
+    logger.withFields({ startPos: vecToCoord(startPos), goal: goalPos, initialTimeoutMs: currentTimeoutMs }).log('Navigation started')
+
     try {
       bot.pathfinder.setGoal(goal)
     }
