@@ -43,6 +43,7 @@ const REBOOTSTRAP_WOOD_THRESHOLD = 1
 const DEATH_POINT_REACHED_DISTANCE = 5
 const DEATH_DROP_SCAN_RADIUS = 6
 const DEATH_POINT_NO_DROP_CHECK_LIMIT = 2
+const LOCAL_FOOD_BUFFER_TARGET_CAP = 8
 
 function buildBaseRecoveryTemplates(base: BaseState, options?: { includeSleep?: boolean, includeWait?: boolean, includeReturn?: boolean }): string[] {
   const templates = [
@@ -98,6 +99,10 @@ function distance(a: { x: number, y: number, z: number }, b: { x: number, y: num
   const dy = a.y - b.y
   const dz = a.z - b.z
   return Math.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+function getEffectiveLocalFoodBufferTarget(requestedTarget: number | undefined): number {
+  return Math.max(2, Math.min(LOCAL_FOOD_BUFFER_TARGET_CAP, requestedTarget ?? 6))
 }
 
 function countDroppedItemsNear(
@@ -313,11 +318,14 @@ export class SurvivalManager {
         ? ['survival.return_to_safe_base', 'survival.cover_heal_recover']
         : ['survival.cover_heal_recover']
     }
-    else if (mission.inventory.foodItems < strategy.active.mission.foodBufferTarget && (safety.food <= 12 || mission.nextStepId === 'collect_food')) {
+    else if (
+      mission.inventory.foodItems < getEffectiveLocalFoodBufferTarget(strategy.active.mission.foodBufferTarget)
+      && (safety.food <= 12 || mission.nextStepId === 'collect_food' || mission.nextStepId === 'secure_food_buffer')
+    ) {
       mode = 'hungry'
       priority = 'high'
       shouldPauseMission = mission.stage !== 'survive'
-      reason = `Food buffer below target (${mission.inventory.foodItems}/${strategy.active.mission.foodBufferTarget}).`
+      reason = `Food buffer below target (${mission.inventory.foodItems}/${getEffectiveLocalFoodBufferTarget(strategy.active.mission.foodBufferTarget)}).`
       suggestedTemplates = ['resource.collect_food_local_scan']
     }
     else if (timePhase !== 'day' && base.anchor && !base.isReady && nearbyHostiles === 0 && safety.status === 'safe') {
@@ -352,7 +360,23 @@ export class SurvivalManager {
         ? ['survival.return_to_safe_base', 'survival.wait_for_daylight']
         : ['survival.wait_for_daylight']
     }
-    else if (base.anchor && !base.isNearBase && (watchdog.status === 'idle' || selectedFailure === 'action_timeout')) {
+    else if (
+      base.anchor
+      && !base.isNearBase
+      && !(
+        mission.nextStepId === 'collect_logs'
+        && mission.templatePatternId === 'resource.collect_logs_local_scan'
+      )
+      && !(
+        mission.nextStepId === 'secure_food_buffer'
+        && mission.templatePatternId === 'resource.collect_food_local_scan'
+      )
+      && !(
+        mission.nextStepId === 'collect_food'
+        && mission.templatePatternId === 'resource.collect_food_local_scan'
+      )
+      && (watchdog.status === 'idle' || selectedFailure === 'action_timeout')
+    ) {
       mode = 'return_to_base'
       priority = 'medium'
       shouldPauseMission = false
@@ -363,7 +387,6 @@ export class SurvivalManager {
     else if (
       base.anchor
       && !base.hasBed
-      && base.hasChest
       && base.hasFurnace
       && timePhase === 'day'
       && nearbyHostiles === 0
@@ -372,17 +395,40 @@ export class SurvivalManager {
       mode = 'stable'
       priority = 'low'
       shouldPauseMission = false
-      reason = 'Base lacks a bed, but daytime conditions are safe enough to keep progressing until a bed is available.'
-      suggestedTemplates = ['base.place_bed']
+      reason = base.hasChest
+        ? 'Base lacks a bed, but daytime conditions are safe enough to keep progressing until a bed is available.'
+        : 'Base has furnace support and daytime conditions are safe enough to keep progressing while bed/chest remain optional.'
+      suggestedTemplates = base.hasChest ? ['base.place_bed'] : ['base.place_bed', 'base.place_chest']
+    }
+    else if (
+      timePhase === 'day'
+      && nearbyHostiles === 0
+      && safety.status === 'safe'
+      && !base.isReady
+      && (mission.stage === 'gather_wood' || mission.stage === 'craft_stone_tools')
+    ) {
+      mode = base.anchor ? 'stable' : 'homeless'
+      priority = 'low'
+      shouldPauseMission = false
+      reason = base.anchor
+        ? 'Early wood-and-tool bootstrap stays active during daytime even if the current base anchor lacks support blocks.'
+        : 'No stable home anchor exists yet, but the initial wood-and-tool bootstrap should finish before shelter setup takes priority.'
+      suggestedTemplates = []
     }
     else if (!base.hasBed || !base.isReady) {
+      const earlyBootstrapWithoutAnchor = !base.anchor && (
+        mission.stage === 'gather_wood'
+        || mission.stage === 'craft_stone_tools'
+      )
       mode = base.anchor ? 'shelter_recovery' : 'homeless'
-      priority = 'medium'
-      shouldPauseMission = mission.stage !== 'survive'
+      priority = earlyBootstrapWithoutAnchor ? 'low' : 'medium'
+      shouldPauseMission = earlyBootstrapWithoutAnchor ? false : mission.stage !== 'survive'
       reason = base.anchor
         ? 'Base infrastructure is incomplete; bootstrap bed and support blocks.'
-        : 'No stable home anchor exists yet.'
-      suggestedTemplates = buildBaseRecoveryTemplates(base)
+        : earlyBootstrapWithoutAnchor
+          ? 'No stable home anchor exists yet, but the initial wood-and-tool bootstrap should finish before shelter setup takes priority.'
+          : 'No stable home anchor exists yet.'
+      suggestedTemplates = earlyBootstrapWithoutAnchor ? [] : buildBaseRecoveryTemplates(base)
     }
 
     this.state = {

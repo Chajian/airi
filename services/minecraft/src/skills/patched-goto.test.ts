@@ -52,4 +52,41 @@ describe('patchedGoto', () => {
       vi.useRealTimers()
     }
   })
+
+  it('suppresses delayed path_stop after a settled navigation so the next run is not cancelled', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const bot = createBot()
+
+      const firstRun = patchedGoto(bot, { heuristic: () => 2 })
+      bot.emit('goal_reached')
+      await vi.advanceTimersByTimeAsync(0)
+      await expect(firstRun).resolves.toMatchObject({
+        ok: true,
+        reason: 'success',
+      })
+
+      const secondRun = patchedGoto(bot, { heuristic: () => 2 })
+      bot.emit('path_stop')
+      await vi.advanceTimersByTimeAsync(0)
+
+      let settled = false
+      void secondRun.then(() => {
+        settled = true
+      })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(settled).toBe(false)
+
+      bot.emit('goal_reached')
+      await vi.advanceTimersByTimeAsync(0)
+      await expect(secondRun).resolves.toMatchObject({
+        ok: true,
+        reason: 'success',
+      })
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -41,10 +41,45 @@ describe('LearningJournal', () => {
       missionStep: 'craft_stone_pickaxe',
       rewardTotal: 18,
     })
+    journal.record({
+      type: 'food_strategy_selected',
+      at: 3,
+      turnId: 4,
+      missionStep: 'collect_food',
+      strategy: 'harvest_local_crops',
+      risk: 'low',
+      reason: 'Prefer nearby mature crops because they are renewable and usually safer than hunting.',
+      health: 18,
+      food: 6,
+      nearbyHostiles: 0,
+      candidates: [
+        { strategy: 'harvest_local_crops', score: 82, risk: 'low' },
+        { strategy: 'hunt_local_animals', score: 48, risk: 'medium' },
+      ],
+    })
+    journal.record({
+      type: 'food_strategy_result',
+      at: 4,
+      turnId: 4,
+      missionStep: 'collect_food',
+      strategy: 'harvest_local_crops',
+      ok: true,
+      durationMs: 14000,
+      error: null,
+      directFoodDelta: 3,
+      cookedFoodDelta: 0,
+      rawFoodDelta: 0,
+      seedDelta: -1,
+      tilesPlanted: 0,
+      animalsKilled: 0,
+      cropsHarvested: 3,
+      damageTaken: 0,
+      rewardDelta: 8.4,
+    })
 
     expect(existsSync(filePath)).toBe(true)
     const lines = readFileSync(filePath, 'utf8').trim().split('\n')
-    expect(lines).toHaveLength(2)
+    expect(lines).toHaveLength(4)
     expect(JSON.parse(lines[0])).toMatchObject({
       type: 'diagnosis',
       rootCause: 'base_not_ready',
@@ -53,6 +88,16 @@ describe('LearningJournal', () => {
       type: 'template_execution',
       patternId: 'craft.stone_pickaxe',
       outcome: 'success',
+    })
+    expect(JSON.parse(lines[2])).toMatchObject({
+      type: 'food_strategy_selected',
+      strategy: 'harvest_local_crops',
+      risk: 'low',
+    })
+    expect(JSON.parse(lines[3])).toMatchObject({
+      type: 'food_strategy_result',
+      strategy: 'harvest_local_crops',
+      ok: true,
     })
   })
 })

@@ -9,6 +9,7 @@ import { useLogger } from '../../utils/logger'
 import { breakBlockAt } from '../blocks'
 import { goToPosition } from '../movement'
 import { getNearestBlocks } from '../world'
+import { stripMine } from './strip-mine'
 import { pickupNearbyItems } from './world-interactions'
 
 const logger = useLogger()
@@ -165,7 +166,17 @@ export async function gatherRawIron(
           return { ok: true, collected: rawIronCount - startingRawIronCount }
         }
 
-        logger.log('No reachable raw iron ore found nearby.')
+        // Fallback to strip mining
+        logger.log('No visible iron ore. Falling back to strip mining.')
+        const stripResult = await stripMine(mineflayer, {
+          targetOreNames: RAW_IRON_BLOCK_NAMES,
+          targetY: 16,
+          maxTunnelLength: 32,
+        })
+        if (stripResult.collected > 0) {
+          rawIronCount = getRawIronCount(mineflayer)
+          return { ok: true, collected: rawIronCount - startingRawIronCount }
+        }
         return { ok: false, collected: 0 }
       }
 

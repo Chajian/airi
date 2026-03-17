@@ -353,6 +353,9 @@ function distanceBetween(a: { x: number, y: number, z: number }, b: { x: number,
 }
 
 function collectBlockRecords(mineflayer: Mineflayer, range: number, limit: number, exactNames: string[] | null = null): BlockRecord[] {
+  if (!mineflayer?.bot || typeof mineflayer.bot.findBlocks !== 'function' || !mineflayer.bot.entity?.position)
+    return []
+
   const exactNameSet = exactNames && exactNames.length > 0
     ? new Set(exactNames.map(name => name.toLowerCase()))
     : null

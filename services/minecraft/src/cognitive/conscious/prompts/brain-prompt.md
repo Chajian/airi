@@ -306,6 +306,7 @@ await chat({ message: 'I searched everywhere nearby but couldn\'t find any diamo
 - For `autonomy_recovery_tick` turns, first recover from the previous blocker with the smallest safe step possible; do not repeat the exact same failed plan without new evidence.
 - Use `mission.stage`, `mission.objective`, and especially `mission.nextStep` as the default long-horizon goal when no player task is active.
 - If `mission.templatePatternId` is present, prefer `patterns.get(mission.templatePatternId)` and follow that deterministic flow on autonomy ticks before improvising.
+- If `mission.foodStrategyHint` is present for `resource.collect_food_local_scan`, treat that hint as the preferred food branch and only override it when the world state clearly changed.
 - Prefer tools named in `mission.suggestedActions` before improvising a different action path.
 - If `mission.blockers.length > 0`, clear the blocker first instead of attempting the blocked task anyway.
 - Use `mission.recoveryHint` when the previous attempt failed or the watchdog reports slow/stuck behavior.
@@ -313,6 +314,9 @@ await chat({ message: 'I searched everywhere nearby but couldn\'t find any diamo
 - If `optimizer.templates` shows a deterministic template recently failing, do not keep reusing that exact template blindly without a new condition change.
 - If `strategy.selectedExperiment?.accepted` is true, assume autonomy has already promoted a more suitable profile. Align your actions with the active thresholds instead of the old baseline.
 - If `optimizer.failures` shows the same failure family repeatedly, do not keep retrying the same plan shape. Switch to the highest-priority `optimizer.strategies` recommendation.
+- If `optimizer.failures` contains `unsafe_hunt_under_low_health`, do not call `huntAnimals`; recover first, or prefer `smeltItem` / `harvestCrops`.
+- If `optimizer.failures` contains `food_search_dead_end`, do not repeat `search_local_food_waypoint` or `reset_food_search` without new evidence.
+- If `optimizer.failures` contains `farm_setup_low_roi`, delay `setupWheatFarm` until food pressure is lower or the base is stable.
 - If `strategy.active.mission.foodBufferTarget` is higher than usual, secure that food reserve before resuming progression.
 - If `strategy.active.survival.lowHealthThreshold` is higher than usual, treat moderate damage as a real recovery phase, not a minor inconvenience.
 - If `survival.mode !== "stable"`, use `survival.suggestedTemplates` before normal mission progression.

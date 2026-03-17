@@ -119,8 +119,8 @@ export async function classifyInstanceOwnership(params: {
   if (managedState && !managedPidAlive && portOwnerPid !== managedState.pid) {
     return {
       clearManagedState: true,
-      instanceOwner: portOwnerPid ? 'external' : 'none',
-      managedState: null,
+      instanceOwner: portOwnerPid ? 'external' : 'managed',
+      managedState,
       portOwnerPid,
     }
   }

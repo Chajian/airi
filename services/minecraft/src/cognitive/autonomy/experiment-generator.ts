@@ -30,7 +30,11 @@ function withMetadata(
     id: `${failure.id}:v${profile.version}`,
     label: `${failure.id} recovery`,
     basedOn: failure.id,
-    focusArea: failure.id === 'resource_scan_dead_end' || failure.id === 'action_timeout' ? 'navigation' : failure.id === 'food_insecurity' ? 'resource' : 'survival',
+    focusArea: failure.id === 'resource_scan_dead_end' || failure.id === 'action_timeout'
+      ? 'navigation'
+      : failure.id === 'food_insecurity' || failure.id === 'food_search_dead_end' || failure.id === 'farm_setup_low_roi'
+        ? 'resource'
+        : 'survival',
     rationale: failure.evidence,
     profile,
     diff,
@@ -66,6 +70,20 @@ function createCandidateProfile(
     case 'food_insecurity':
       profile.survival.lowHealthThreshold = clamp(profile.survival.lowHealthThreshold + 1, 8, 16)
       profile.mission.foodBufferTarget = clamp(profile.mission.foodBufferTarget + 4, 6, 16)
+      return withMetadata(activeProfile, profile, failure)
+    case 'food_search_dead_end':
+      profile.navigation.localScanRadius = clamp(profile.navigation.localScanRadius + 6, 12, 48)
+      profile.navigation.localSearchWaypoints = clamp(profile.navigation.localSearchWaypoints + 1, 2, 8)
+      profile.mission.foodBufferTarget = clamp(profile.mission.foodBufferTarget + 2, 6, 16)
+      return withMetadata(activeProfile, profile, failure)
+    case 'unsafe_hunt_under_low_health':
+      profile.survival.lowHealthThreshold = clamp(profile.survival.lowHealthThreshold + 2, 8, 16)
+      profile.survival.criticalHealthThreshold = clamp(profile.survival.criticalHealthThreshold + 1, 4, 10)
+      profile.mission.foodBufferTarget = clamp(profile.mission.foodBufferTarget + 2, 6, 16)
+      return withMetadata(activeProfile, profile, failure)
+    case 'farm_setup_low_roi':
+      profile.mission.foodBufferTarget = clamp(profile.mission.foodBufferTarget + 1, 6, 16)
+      profile.navigation.localSearchWaypoints = clamp(profile.navigation.localSearchWaypoints - 1, 2, 8)
       return withMetadata(activeProfile, profile, failure)
     case 'action_timeout':
       profile.navigation.watchdogStuckMsOverride = Math.min(profile.navigation.watchdogStuckMsOverride ?? 60_000, 60_000)

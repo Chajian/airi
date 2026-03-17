@@ -566,6 +566,361 @@ describe('SurvivalManager', () => {
     expect(state.suggestedTemplates).toEqual(['base.place_bed'])
   })
 
+  it('does not pause daytime progression when furnace support exists even without a chest', () => {
+    const manager = new SurvivalManager()
+    const state = manager.refresh(
+      createBot({ timeOfDay: 6000, selfPos: { x: -2, y: 68, z: 52 } }),
+      createMission({
+        stage: 'smelt_iron',
+        nextStepId: 'smelt_raw_iron',
+        inventory: {
+          logs: 0,
+          planks: 3,
+          sticks: 2,
+          craftingTables: 1,
+          cobblestone: 2,
+          furnaces: 1,
+          rawIron: 3,
+          ironIngots: 0,
+          coal: 1,
+          foodItems: 0,
+          hasWoodenPickaxe: true,
+          hasStonePickaxe: false,
+          hasIronPickaxe: true,
+        },
+      }),
+      { status: 'healthy', idleForMs: 0, queueStalled: false, executingTool: null, executingForMs: null, stuckCount: 0, reason: 'ok', shouldInterrupt: false, updatedAt: Date.now() },
+      { status: 'safe', health: 20, food: 20, recentDamageTaken: null, recentDamageAgeMs: null, recentDeaths: 0, lastDeathAgeMs: null, deathLoopSuspected: false, reason: 'ok', suggestedActions: [], shouldInterrupt: false, shouldPauseAutonomy: false, updatedAt: Date.now() },
+      createOptimizer(),
+      {
+        active: {
+          mission: {
+            foodBufferTarget: 6,
+            plankTarget: 4,
+            stickTarget: 2,
+            cobblestoneForStonePickaxe: 3,
+            cobblestoneForFurnace: 8,
+            ironIngotTarget: 3,
+          },
+          survival: {
+            criticalHealthThreshold: 4,
+            lowHealthThreshold: 8,
+            recentDamageWindowMs: 15000,
+            respawnRecoveryWindowMs: 20000,
+            deathLoopWindowMs: 90000,
+            deathLoopThreshold: 2,
+          },
+        },
+        selectedExperiment: null,
+      } as any,
+      {
+        anchor: { x: -3, y: 71, z: 52 },
+        bedPos: null,
+        chestPos: null,
+        furnacePos: { x: -2, y: 68, z: 52 },
+        lastSafePos: { x: -3, y: 71, z: 52 },
+        isReady: false,
+        hasBed: false,
+        hasChest: false,
+        hasFurnace: true,
+        isNearBase: true,
+        distanceToBase: 0,
+        reason: 'furnace ready',
+        updatedAt: Date.now(),
+      } as any,
+    )
+
+    expect(state.mode).toBe('stable')
+    expect(state.shouldPauseMission).toBe(false)
+    expect(state.suggestedTemplates).toEqual(['base.place_bed', 'base.place_chest'])
+  })
+
+  it('does not preempt bounded collect_logs with return_to_base while daytime progression is active', () => {
+    const manager = new SurvivalManager()
+    const state = manager.refresh(
+      createBot({ timeOfDay: 6000, selfPos: { x: 40, y: 70, z: 20 } }),
+      createMission({
+        stage: 'prepare_midgame',
+        nextStepId: 'collect_logs',
+        templatePatternId: 'resource.collect_logs_local_scan',
+        inventory: {
+          logs: 0,
+          planks: 2,
+          sticks: 2,
+          craftingTables: 1,
+          cobblestone: 8,
+          furnaces: 1,
+          rawIron: 0,
+          ironIngots: 3,
+          coal: 2,
+          foodItems: 3,
+          hasWoodenPickaxe: true,
+          hasStonePickaxe: false,
+          hasIronPickaxe: true,
+        },
+      }),
+      { status: 'idle', idleForMs: 9000, queueStalled: false, executingTool: null, executingForMs: null, stuckCount: 1, reason: 'waiting', shouldInterrupt: false, updatedAt: Date.now() },
+      { status: 'safe', health: 20, food: 20, recentDamageTaken: null, recentDamageAgeMs: null, recentDeaths: 0, lastDeathAgeMs: null, deathLoopSuspected: false, reason: 'ok', suggestedActions: [], shouldInterrupt: false, shouldPauseAutonomy: false, updatedAt: Date.now() },
+      createOptimizer({
+        failures: [{ id: 'action_timeout', priority: 'medium', occurrences: 1, confidence: 0.7, evidence: 'navigation timed out' }],
+      }),
+      {
+        active: {
+          mission: {
+            foodBufferTarget: 6,
+            plankTarget: 4,
+            stickTarget: 2,
+            cobblestoneForStonePickaxe: 3,
+            cobblestoneForFurnace: 8,
+            ironIngotTarget: 3,
+          },
+          survival: {
+            criticalHealthThreshold: 4,
+            lowHealthThreshold: 8,
+            recentDamageWindowMs: 15000,
+            respawnRecoveryWindowMs: 20000,
+            deathLoopWindowMs: 90000,
+            deathLoopThreshold: 2,
+          },
+        },
+        selectedExperiment: null,
+      } as any,
+      {
+        anchor: { x: 0, y: 68, z: 0 },
+        bedPos: null,
+        chestPos: { x: 1, y: 68, z: 0 },
+        furnacePos: { x: -1, y: 68, z: 0 },
+        lastSafePos: { x: 0, y: 68, z: 0 },
+        isReady: false,
+        hasBed: false,
+        hasChest: true,
+        hasFurnace: true,
+        isNearBase: false,
+        distanceToBase: 45,
+        reason: 'wood run active',
+        updatedAt: Date.now(),
+      } as any,
+    )
+
+    expect(state.mode).toBe('stable')
+    expect(state.shouldReturnBase).toBe(false)
+    expect(state.shouldPauseMission).toBe(false)
+    expect(state.suggestedTemplates).toEqual(['base.place_bed'])
+  })
+
+  it('does not pause early wood bootstrap for homeless daytime progression without an anchor', () => {
+    const manager = new SurvivalManager()
+    const state = manager.refresh(
+      createBot({ timeOfDay: 6000, selfPos: { x: 8, y: 21, z: 1 } }),
+      createMission({
+        stage: 'gather_wood',
+        nextStepId: 'craft_planks',
+        templatePatternId: 'craft.planks_from_logs',
+        inventory: {
+          logs: 1,
+          planks: 0,
+          sticks: 0,
+          craftingTables: 0,
+          cobblestone: 0,
+          furnaces: 0,
+          rawIron: 0,
+          ironIngots: 0,
+          coal: 0,
+          foodItems: 2,
+          hasWoodenPickaxe: false,
+          hasStonePickaxe: false,
+          hasIronPickaxe: false,
+        },
+      }),
+      { status: 'healthy', idleForMs: 0, queueStalled: false, executingTool: null, executingForMs: null, stuckCount: 0, reason: 'ok', shouldInterrupt: false, updatedAt: Date.now() },
+      { status: 'safe', health: 20, food: 20, recentDamageTaken: null, recentDamageAgeMs: null, recentDeaths: 0, lastDeathAgeMs: null, deathLoopSuspected: false, reason: 'ok', suggestedActions: [], shouldInterrupt: false, shouldPauseAutonomy: false, updatedAt: Date.now() },
+      createOptimizer(),
+      {
+        active: {
+          mission: {
+            foodBufferTarget: 6,
+            plankTarget: 4,
+            stickTarget: 2,
+            cobblestoneForStonePickaxe: 3,
+            cobblestoneForFurnace: 8,
+            ironIngotTarget: 3,
+          },
+          survival: {
+            criticalHealthThreshold: 4,
+            lowHealthThreshold: 8,
+            recentDamageWindowMs: 15000,
+            respawnRecoveryWindowMs: 20000,
+            deathLoopWindowMs: 90000,
+            deathLoopThreshold: 2,
+          },
+        },
+        selectedExperiment: null,
+      } as any,
+      {
+        anchor: null,
+        bedPos: null,
+        chestPos: null,
+        furnacePos: null,
+        lastSafePos: { x: 8, y: 21, z: 1 },
+        isReady: false,
+        hasBed: false,
+        hasChest: false,
+        hasFurnace: false,
+        isNearBase: false,
+        distanceToBase: null,
+        reason: 'none',
+        updatedAt: Date.now(),
+      } as any,
+    )
+
+    expect(state.mode).toBe('homeless')
+    expect(state.shouldPauseMission).toBe(false)
+    expect(state.suggestedTemplates).toEqual([])
+  })
+
+  it('does not preempt early wood bootstrap for an anchored but incomplete daytime base', () => {
+    const manager = new SurvivalManager()
+    const state = manager.refresh(
+      createBot({ timeOfDay: 6000, selfPos: { x: -168, y: -50, z: -74 } }),
+      createMission({
+        stage: 'gather_wood',
+        nextStepId: 'craft_wooden_pickaxe',
+        templatePatternId: 'craft.wooden_pickaxe',
+        inventory: {
+          logs: 1,
+          planks: 0,
+          sticks: 0,
+          craftingTables: 0,
+          cobblestone: 0,
+          furnaces: 0,
+          rawIron: 0,
+          ironIngots: 0,
+          coal: 0,
+          foodItems: 2,
+          hasWoodenPickaxe: false,
+          hasStonePickaxe: false,
+          hasIronPickaxe: false,
+        },
+      }),
+      { status: 'healthy', idleForMs: 0, queueStalled: false, executingTool: null, executingForMs: null, stuckCount: 0, reason: 'ok', shouldInterrupt: false, updatedAt: Date.now() },
+      { status: 'safe', health: 20, food: 20, recentDamageTaken: null, recentDamageAgeMs: null, recentDeaths: 0, lastDeathAgeMs: null, deathLoopSuspected: false, reason: 'ok', suggestedActions: [], shouldInterrupt: false, shouldPauseAutonomy: false, updatedAt: Date.now() },
+      createOptimizer(),
+      {
+        active: {
+          mission: {
+            foodBufferTarget: 6,
+            plankTarget: 4,
+            stickTarget: 2,
+            cobblestoneForStonePickaxe: 3,
+            cobblestoneForFurnace: 8,
+            ironIngotTarget: 3,
+          },
+          survival: {
+            criticalHealthThreshold: 4,
+            lowHealthThreshold: 8,
+            recentDamageWindowMs: 15000,
+            respawnRecoveryWindowMs: 20000,
+            deathLoopWindowMs: 90000,
+            deathLoopThreshold: 2,
+          },
+        },
+        selectedExperiment: null,
+      } as any,
+      {
+        anchor: { x: -170, y: -60, z: -76 },
+        bedPos: { x: -170, y: -60, z: -76 },
+        chestPos: null,
+        furnacePos: null,
+        lastSafePos: { x: -168, y: -50, z: -74 },
+        isReady: false,
+        hasBed: true,
+        hasChest: false,
+        hasFurnace: false,
+        isNearBase: false,
+        distanceToBase: 10,
+        reason: 'bed only',
+        updatedAt: Date.now(),
+      } as any,
+    )
+
+    expect(state.mode).toBe('stable')
+    expect(state.shouldPauseMission).toBe(false)
+    expect(state.shouldReturnBase).toBe(false)
+    expect(state.suggestedTemplates).toEqual([])
+  })
+
+  it('does not preempt bounded secure_food with return_to_base while daytime food recovery is active', () => {
+    const manager = new SurvivalManager()
+    const state = manager.refresh(
+      createBot({ timeOfDay: 6000, selfPos: { x: 40, y: 70, z: 20 } }),
+      createMission({
+        stage: 'secure_food',
+        nextStepId: 'secure_food_buffer',
+        templatePatternId: 'resource.collect_food_local_scan',
+        inventory: {
+          logs: 0,
+          planks: 2,
+          sticks: 2,
+          craftingTables: 1,
+          cobblestone: 8,
+          furnaces: 1,
+          rawIron: 0,
+          ironIngots: 3,
+          coal: 2,
+          foodItems: 5,
+          hasWoodenPickaxe: true,
+          hasStonePickaxe: false,
+          hasIronPickaxe: true,
+        },
+      }),
+      { status: 'idle', idleForMs: 9000, queueStalled: false, executingTool: null, executingForMs: null, stuckCount: 1, reason: 'waiting', shouldInterrupt: false, updatedAt: Date.now() },
+      { status: 'safe', health: 20, food: 20, recentDamageTaken: null, recentDamageAgeMs: null, recentDeaths: 0, lastDeathAgeMs: null, deathLoopSuspected: false, reason: 'ok', suggestedActions: [], shouldInterrupt: false, shouldPauseAutonomy: false, updatedAt: Date.now() },
+      createOptimizer({
+        failures: [{ id: 'action_timeout', priority: 'medium', occurrences: 1, confidence: 0.7, evidence: 'navigation timed out' }],
+      }),
+      {
+        active: {
+          mission: {
+            foodBufferTarget: 10,
+            plankTarget: 4,
+            stickTarget: 2,
+            cobblestoneForStonePickaxe: 3,
+            cobblestoneForFurnace: 8,
+            ironIngotTarget: 3,
+          },
+          survival: {
+            criticalHealthThreshold: 4,
+            lowHealthThreshold: 8,
+            recentDamageWindowMs: 15000,
+            respawnRecoveryWindowMs: 20000,
+            deathLoopWindowMs: 90000,
+            deathLoopThreshold: 2,
+          },
+        },
+        selectedExperiment: null,
+      } as any,
+      {
+        anchor: { x: 0, y: 68, z: 0 },
+        bedPos: null,
+        chestPos: { x: 1, y: 68, z: 0 },
+        furnacePos: { x: -1, y: 68, z: 0 },
+        lastSafePos: { x: 0, y: 68, z: 0 },
+        isReady: false,
+        hasBed: false,
+        hasChest: true,
+        hasFurnace: true,
+        isNearBase: false,
+        distanceToBase: 45,
+        reason: 'food run active',
+        updatedAt: Date.now(),
+      } as any,
+    )
+
+    expect(state.mode).toBe('hungry')
+    expect(state.shouldReturnBase).toBe(false)
+    expect(state.suggestedTemplates).toEqual(['resource.collect_food_local_scan'])
+  })
+
   it('prioritizes death loop recovery with return-to-base when possible', () => {
     const manager = new SurvivalManager()
     const state = manager.refresh(

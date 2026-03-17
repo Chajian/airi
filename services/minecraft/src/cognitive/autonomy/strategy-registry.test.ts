@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 
 import { describe, expect, it } from 'vitest'
 
+import { decideFoodStrategy, type FoodPolicyContext } from './food-policy'
 import { generateStrategyExperiments } from './experiment-generator'
 import { evaluateStrategyCandidate } from './policy-evaluator'
 import { StrategyRegistry } from './strategy-registry'
@@ -62,6 +63,50 @@ function createRegistry(now: number) {
   return {
     registry,
     cleanup: () => rmSync(tempDir, { recursive: true, force: true }),
+  }
+}
+
+function createFoodContext(overrides: Partial<FoodPolicyContext> = {}): FoodPolicyContext {
+  return {
+    now: 1,
+    health: 10,
+    food: 5,
+    safetyStatus: 'safe',
+    survivalMode: 'mission',
+    nearbyHostiles: 0,
+    isNight: false,
+    isNearBase: false,
+    distanceToBase: null,
+    missionStep: 'collect_food',
+    lastFailureReason: null,
+    inventory: {
+      foodItems: 0,
+      cookedFoodItems: 0,
+      rawMeatItems: 0,
+      wheatSeeds: 0,
+      hoes: 0,
+      coal: 0,
+      furnaces: 0,
+      waterBuckets: 0,
+      breadCraftableCount: 0,
+      hasFurnaceSupport: false,
+    },
+    world: {
+      nearbyMatureCrops: 0,
+      nearbyPassiveAnimals: 4,
+    },
+    searchState: {
+      attempt: 0,
+      sweep: 0,
+      navFailureCount: 0,
+    },
+    strategy: {
+      foodBufferTarget: 6,
+      lowHealthThreshold: 8,
+      localSearchWaypoints: 4,
+      localScanRadius: 24,
+    },
+    ...overrides,
   }
 }
 
@@ -168,6 +213,81 @@ describe('strategy registry', () => {
     }
     finally {
       rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('lets a promoted unsafe-hunt profile change downstream food policy hints', () => {
+    const now = Date.now()
+    const active = createBaselineStrategyProfile(now)
+    const optimizer = createOptimizerState({
+      telemetry: {
+        lifetime: {
+          autonomyTicks: 6,
+          recoveryTicks: 1,
+          actionSuccesses: 0,
+          actionFailures: 1,
+          giveUps: 0,
+          deaths: 0,
+        },
+        recent: {
+          windowMs: 600000,
+          autonomyTicks: 6,
+          recoveryTicks: 1,
+          actionSuccesses: 0,
+          actionFailures: 1,
+          giveUps: 0,
+          deaths: 0,
+          stalledTicks: 0,
+          progressionMoments: 0,
+        },
+        reward: {
+          survival: -8,
+          progression: 0,
+          reliabilityPenalty: -1,
+          stagnationPenalty: 0,
+          total: -9,
+        },
+        updatedAt: now,
+      },
+      failures: [{
+        id: 'unsafe_hunt_under_low_health',
+        priority: 'high',
+        occurrences: 1,
+        confidence: 0.86,
+        evidence: 'foodStrategy=hunt_local_animals; health=8; safety=recovering',
+      }],
+    })
+
+    const [candidate] = generateStrategyExperiments(optimizer, active, now)
+    const evaluation = evaluateStrategyCandidate(candidate!, active, optimizer, 120000)
+    const { registry, cleanup } = createRegistry(now)
+
+    try {
+      const state = registry.sync([candidate!], [evaluation], now)
+      expect(state.active.id).toBe(candidate?.profile.id)
+
+      const baselineDecision = decideFoodStrategy(createFoodContext({
+        strategy: {
+          foodBufferTarget: active.mission.foodBufferTarget,
+          lowHealthThreshold: active.survival.lowHealthThreshold,
+          localSearchWaypoints: active.navigation.localSearchWaypoints,
+          localScanRadius: active.navigation.localScanRadius,
+        },
+      }))
+      const promotedDecision = decideFoodStrategy(createFoodContext({
+        strategy: {
+          foodBufferTarget: state.active.mission.foodBufferTarget,
+          lowHealthThreshold: state.active.survival.lowHealthThreshold,
+          localSearchWaypoints: state.active.navigation.localSearchWaypoints,
+          localScanRadius: state.active.navigation.localScanRadius,
+        },
+      }))
+
+      expect(baselineDecision.strategy).toBe('hunt_local_animals')
+      expect(promotedDecision.strategy).not.toBe('hunt_local_animals')
+    }
+    finally {
+      cleanup()
     }
   })
 })

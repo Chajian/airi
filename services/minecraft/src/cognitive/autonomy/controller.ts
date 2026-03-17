@@ -6,6 +6,7 @@ interface AutonomyControllerOptions {
   tickMs: number
   cooldownMs: number
   maxActionsPerCycle: number
+  startDelayMs?: number
   onTick: (payload: AutonomyTickPayload) => Promise<void> | void
   onError?: (error: Error) => void
 }
@@ -16,6 +17,7 @@ export class AutonomyController {
   private mode: AutoMode
   private enabled: boolean
   private timer: NodeJS.Timeout | null = null
+  private startupTimer: NodeJS.Timeout | null = null
   private inFlight = false
   private lastTickAt: number | null = null
 
@@ -33,10 +35,14 @@ export class AutonomyController {
     }, this.options.tickMs)
 
     if (this.enabled)
-      void this.tick()
+      this.scheduleStartupTick()
   }
 
   public stop(): void {
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer)
+      this.startupTimer = null
+    }
     if (!this.timer)
       return
 
@@ -47,13 +53,21 @@ export class AutonomyController {
   public enable(mode: Exclude<AutoMode, 'off'> = SAFE_DEFAULT_MODE): AutonomyStatus {
     this.mode = mode
     this.enabled = true
-    if (this.timer)
-      void this.tick()
+    if (this.timer) {
+      if (this.lastTickAt === null)
+        this.scheduleStartupTick()
+      else
+        void this.tick()
+    }
     return this.getStatus()
   }
 
   public disable(): AutonomyStatus {
     this.enabled = false
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer)
+      this.startupTimer = null
+    }
     return this.getStatus()
   }
 
@@ -114,6 +128,27 @@ export class AutonomyController {
       return
 
     await this.emitTick(now, 'autonomy_tick')
+  }
+
+  private scheduleStartupTick(): void {
+    if (!this.enabled || this.mode === 'off' || this.lastTickAt !== null)
+      return
+
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer)
+      this.startupTimer = null
+    }
+
+    const delayMs = Math.max(0, this.options.startDelayMs ?? 0)
+    if (delayMs === 0) {
+      void this.tick()
+      return
+    }
+
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null
+      void this.tick()
+    }, delayMs)
   }
 
   private async emitTick(now: number, reason: AutonomyTickPayload['reason']): Promise<void> {

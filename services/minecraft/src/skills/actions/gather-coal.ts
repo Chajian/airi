@@ -9,6 +9,7 @@ import { useLogger } from '../../utils/logger'
 import { breakBlockAt } from '../blocks'
 import { goToPosition } from '../movement'
 import { getNearestBlocks } from '../world'
+import { stripMine } from './strip-mine'
 import { pickupNearbyItems } from './world-interactions'
 
 const logger = useLogger()
@@ -160,7 +161,18 @@ export async function gatherCoal(
           return { ok: true, collected: coalCount - startingCoalCount }
         }
 
-        logger.log('No reachable coal ore found nearby.')
+        // Fallback to strip mining
+        logger.log('No visible coal ore. Falling back to strip mining.')
+        const mineY = Math.floor(mineflayer.bot.entity.position.y) <= 0 ? 0 : 48
+        const stripResult = await stripMine(mineflayer, {
+          targetOreNames: COAL_BLOCK_NAMES,
+          targetY: mineY,
+          maxTunnelLength: 24,
+        })
+        if (stripResult.collected > 0) {
+          coalCount = getCoalCount(mineflayer)
+          return { ok: true, collected: coalCount - startingCoalCount }
+        }
         return { ok: false, collected: 0 }
       }
 

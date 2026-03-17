@@ -77,4 +77,33 @@ describe('BaseManager', () => {
     expect(state.hasFurnace).toBe(true)
     expect(state.reason).toContain('runtime position unavailable')
   })
+
+  it('prefers discovered support blocks over a transient safe position as the base anchor', () => {
+    const manager = new BaseManager()
+
+    const state = manager.refresh(createBot({
+      selfPos: { x: 18, y: 70, z: 18 },
+      blocks: [
+        { x: 2, y: 64, z: 0, name: 'furnace' },
+        { x: 0, y: 64, z: 2, name: 'chest' },
+      ],
+    }), { status: 'safe' })
+
+    expect(state.anchor).toEqual({ x: 0, y: 64, z: 2 })
+    expect(state.hasChest).toBe(true)
+    expect(state.hasFurnace).toBe(true)
+  })
+
+  it('does not promote a transient safe position into a base anchor without support blocks', () => {
+    const manager = new BaseManager()
+
+    const state = manager.refresh(createBot({
+      selfPos: { x: 10, y: 33, z: 1 },
+      blocks: [],
+    }), { status: 'safe' })
+
+    expect(state.anchor).toBeNull()
+    expect(state.lastSafePos).toEqual({ x: 10, y: 33, z: 1 })
+    expect(state.reason).toContain('Last safe position remembered')
+  })
 })

@@ -34,7 +34,7 @@ describe('process control ownership classification', () => {
     expect(isDescendantProcess).toHaveBeenCalledWith(4200, 4100)
   })
 
-  it('clears stale managed state when the managed process is gone', async () => {
+  it('keeps stale managed ownership when the managed process is gone and no external listener exists', async () => {
     const ownership = await classifyInstanceOwnership({
       managedState,
       managedPidAlive: false,
@@ -44,8 +44,8 @@ describe('process control ownership classification', () => {
 
     expect(ownership).toMatchObject({
       clearManagedState: true,
-      instanceOwner: 'none',
-      managedState: null,
+      instanceOwner: 'managed',
+      managedState,
       portOwnerPid: null,
     })
   })

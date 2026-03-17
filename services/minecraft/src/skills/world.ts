@@ -29,13 +29,26 @@ export function getNearestFreeSpace(
     maxDistance: distance,
     count: 1000,
   })
+  const occupiedFeetX = Math.floor(mineflayer.bot.entity.position.x)
+  const occupiedFeetY = Math.floor(mineflayer.bot.entity.position.y)
+  const occupiedFeetZ = Math.floor(mineflayer.bot.entity.position.z)
+  const occupiedHeadY = occupiedFeetY + 1
 
   for (let i = 0; i < empty_pos.length; i++) {
+    const candidate = empty_pos[i]
+    if (
+      candidate.x === occupiedFeetX
+      && candidate.z === occupiedFeetZ
+      && (candidate.y === occupiedFeetY || candidate.y === occupiedHeadY)
+    ) {
+      continue
+    }
+
     let empty = true
     for (let x = 0; x < size; x++) {
       for (let z = 0; z < size; z++) {
-        const top = mineflayer.bot.blockAt(empty_pos[i].offset(x, 0, z))
-        const bottom = mineflayer.bot.blockAt(empty_pos[i].offset(x, -1, z))
+        const top = mineflayer.bot.blockAt(candidate.offset(x, 0, z))
+        const bottom = mineflayer.bot.blockAt(candidate.offset(x, -1, z))
         if (
           !top
           || top.name !== 'air'
@@ -51,7 +64,7 @@ export function getNearestFreeSpace(
         break
     }
     if (empty) {
-      return empty_pos[i]
+      return candidate
     }
   }
   return undefined

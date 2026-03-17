@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest'
 
 import { AutonomyOptimizer } from './optimizer'
+import type { OptimizerMissionSnapshot } from './optimizer'
 
-function createMission(overrides: Record<string, unknown> = {}) {
+function createMission(overrides: Record<string, unknown> = {}): OptimizerMissionSnapshot {
   return {
     stage: 'gather_wood',
     nextStepId: 'collect_logs',
     nextStep: 'Collect nearby logs.',
     blockers: [],
     lastFailureReason: null,
+    foodStrategyHint: null,
+    foodPressureLevel: 'low',
     lastProgressAt: Date.now(),
     inventory: {
       logs: 0,
@@ -21,6 +24,10 @@ function createMission(overrides: Record<string, unknown> = {}) {
       ironIngots: 0,
       coal: 0,
       foodItems: 0,
+      cookedFoodItems: 0,
+      rawMeatItems: 0,
+      wheatSeeds: 0,
+      hoes: 0,
       hasWoodenPickaxe: false,
       hasStonePickaxe: false,
       hasIronPickaxe: false,
@@ -218,5 +225,125 @@ describe('AutonomyOptimizer', () => {
 
     const state = optimizer.getState()
     expect(state.failures.map(item => item.id)).not.toContain('food_insecurity')
+  })
+
+  it('identifies repeated food search failures as a food dead end', () => {
+    const optimizer = new AutonomyOptimizer()
+    optimizer.noteActionFailure('harvestCrops', 'No mature crops found nearby to harvest')
+    optimizer.noteTemplateExecution('resource.collect_food_local_scan', 'failure', 'No nearby food found after local sweep')
+
+    optimizer.observe({
+      event: {
+        type: 'system_alert',
+        payload: { reason: 'autonomy_tick' },
+        source: { type: 'system', id: 'autonomy:tick' },
+        timestamp: Date.now(),
+      } as any,
+      mission: createMission({
+        nextStepId: 'collect_food',
+        foodStrategyHint: 'harvest_local_crops',
+        foodPressureLevel: 'high',
+        lastFailureReason: 'No nearby food found after local sweep.',
+      }),
+      watchdog: createWatchdog(),
+      safety: createSafety({
+        food: 5,
+        health: 16,
+      }),
+    })
+
+    const state = optimizer.getState()
+    expect(state.failures.map(item => item.id)).toContain('food_search_dead_end')
+    expect(state.nextTask?.suggestedPatterns).toContain('resource.collect_food_local_scan')
+  })
+
+  it('treats interrupted food-search navigation as a food dead end signal', () => {
+    const optimizer = new AutonomyOptimizer()
+    optimizer.noteActionFailure('goToCoordinate', 'Path was stopped [reason=interrupted]')
+
+    optimizer.observe({
+      event: {
+        type: 'system_alert',
+        payload: { reason: 'autonomy_tick' },
+        source: { type: 'system', id: 'autonomy:tick' },
+        timestamp: Date.now(),
+      } as any,
+      mission: createMission({
+        nextStepId: 'secure_food_buffer',
+        foodStrategyHint: 'search_local_food_waypoint',
+        foodPressureLevel: 'high',
+        lastFailureReason: 'goToCoordinate: Path was stopped [reason=interrupted]',
+      }),
+      watchdog: createWatchdog(),
+      safety: createSafety({
+        food: 7,
+        health: 18,
+      }),
+    })
+
+    expect(optimizer.getState().failures.map(item => item.id)).toContain('food_search_dead_end')
+  })
+
+  it('flags hunting as unsafe when low-health recovery still tries to hunt', () => {
+    const optimizer = new AutonomyOptimizer()
+    optimizer.noteActionFailure('huntAnimals', 'Could not hunt any animals nearby')
+
+    optimizer.observe({
+      event: {
+        type: 'system_alert',
+        payload: { reason: 'autonomy_tick' },
+        source: { type: 'system', id: 'autonomy:tick' },
+        timestamp: Date.now(),
+      } as any,
+      mission: createMission({
+        nextStepId: 'collect_food',
+        foodStrategyHint: 'hunt_local_animals',
+        foodPressureLevel: 'high',
+        lastFailureReason: 'huntAnimals: Could not hunt any animals nearby',
+      }),
+      watchdog: createWatchdog(),
+      safety: createSafety({
+        status: 'recovering',
+        health: 6,
+        food: 4,
+        recentDamageTaken: 3,
+        recentDamageAgeMs: 500,
+        reason: 'Recent damage while still hungry.',
+      }),
+    })
+
+    const state = optimizer.getState()
+    expect(state.failures.map(item => item.id)).toContain('unsafe_hunt_under_low_health')
+    expect(state.strategies.map(item => item.id)).toContain('survival.disable_hunt_under_pressure')
+  })
+
+  it('flags low-ROI farm bootstrap failures during food recovery', () => {
+    const optimizer = new AutonomyOptimizer()
+    optimizer.noteActionFailure('setupWheatFarm', 'Could not set up wheat farm (need hoe + wheat_seeds)')
+
+    optimizer.observe({
+      event: {
+        type: 'system_alert',
+        payload: { reason: 'autonomy_tick' },
+        source: { type: 'system', id: 'autonomy:tick' },
+        timestamp: Date.now(),
+      } as any,
+      mission: createMission({
+        nextStepId: 'secure_food_buffer',
+        foodStrategyHint: 'setup_local_wheat_farm',
+        foodPressureLevel: 'medium',
+        lastFailureReason: 'setupWheatFarm: Could not set up wheat farm (need hoe + wheat_seeds)',
+      }),
+      watchdog: createWatchdog(),
+      safety: createSafety({
+        status: 'safe',
+        health: 18,
+        food: 10,
+      }),
+    })
+
+    const state = optimizer.getState()
+    expect(state.failures.map(item => item.id)).toContain('farm_setup_low_roi')
+    expect(state.strategies.map(item => item.id)).toContain('resource.defer_farm_until_stable')
   })
 })

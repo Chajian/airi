@@ -64,12 +64,15 @@ diff --git a/lib/plugins/place_block.js b/lib/plugins/place_block.js
 index fdaec6b..08983b6 100644
 --- a/lib/plugins/place_block.js
 +++ b/lib/plugins/place_block.js
-@@ -11,7 +11,7 @@ function inject (bot) {
+@@ -11,10 +11,10 @@ function inject (bot) {
      let newBlock = bot.blockAt(dest)
      if (oldBlock.type === newBlock.type) {
        [oldBlock, newBlock] = await onceWithCleanup(bot, `blockUpdate:${dest}`, {
 -        timeout: 5000,
-+        timeout: 500,
++        // NOTICE: 500ms is too aggressive on LAN servers and causes false placement failures
++        // during shelter bootstrap. Keep the upstream-sized wait so late block updates still
++        // resolve as successful placements instead of trapping autonomy in repeated retries.
++        timeout: 5000,
          // Condition to wait to receive block update actually changing the block type, in case the bot receives block updates with no changes
          // oldBlock and newBlock will both be null when the world unloads
          checkCondition: (oldBlock, newBlock) => !oldBlock || !newBlock || oldBlock.type !== newBlock.type

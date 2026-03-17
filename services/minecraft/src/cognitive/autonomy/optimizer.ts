@@ -4,6 +4,9 @@ export type OptimizerFailureId
   = 'death_loop'
     | 'critical_damage_pressure'
     | 'food_insecurity'
+    | 'food_search_dead_end'
+    | 'unsafe_hunt_under_low_health'
+    | 'farm_setup_low_roi'
     | 'resource_scan_dead_end'
     | 'action_timeout'
     | 'action_failure_burst'
@@ -99,6 +102,8 @@ export interface OptimizerMissionSnapshot {
   nextStep: string
   blockers: string[]
   lastFailureReason: string | null
+  foodStrategyHint?: null | string
+  foodPressureLevel?: 'low' | 'medium' | 'high'
   lastProgressAt: number
   inventory: {
     logs: number
@@ -111,6 +116,10 @@ export interface OptimizerMissionSnapshot {
     ironIngots: number
     coal: number
     foodItems: number
+    cookedFoodItems?: number
+    rawMeatItems?: number
+    wheatSeeds?: number
+    hoes?: number
     hasWoodenPickaxe: boolean
     hasStonePickaxe: boolean
     hasIronPickaxe: boolean
@@ -186,14 +195,37 @@ function isLogSearchNavigationDeadEnd(detail: string): boolean {
     || normalized.includes('stagnation')
 }
 
+function isFoodSearchFailure(detail: string): boolean {
+  const normalized = detail.toLowerCase()
+  return normalized.includes('harvestcrops')
+    || normalized.includes('huntanimals')
+    || normalized.includes('setupwheatfarm')
+    || (normalized.includes('gotocoordinate') && normalized.includes('interrupted'))
+    || normalized.includes('path was stopped')
+    || normalized.includes('no mature crops')
+    || normalized.includes('no huntable animals')
+    || normalized.includes('no nearby food')
+}
+
+function isFarmSetupFailure(detail: string): boolean {
+  const normalized = detail.toLowerCase()
+  return normalized.includes('setupwheatfarm')
+    || normalized.includes('wheat farm')
+    || normalized.includes('wheat_seeds')
+    || normalized.includes('hoe')
+}
+
 function failureRank(id: OptimizerFailureId): number {
   switch (id) {
     case 'death_loop': return 7
     case 'critical_damage_pressure': return 6
-    case 'action_timeout': return 5
-    case 'food_insecurity': return 4
-    case 'action_failure_burst': return 3
-    case 'giveup_loop': return 2
+    case 'unsafe_hunt_under_low_health': return 5
+    case 'action_timeout': return 4
+    case 'food_insecurity': return 3
+    case 'food_search_dead_end': return 2
+    case 'farm_setup_low_roi': return 2
+    case 'action_failure_burst': return 2
+    case 'giveup_loop': return 1
     case 'resource_scan_dead_end': return 1
   }
 }
@@ -475,6 +507,12 @@ export class AutonomyOptimizer {
     const lastFailure = input.mission.lastFailureReason?.toLowerCase() ?? ''
     const recentGiveUpMentions = this.giveUpEvents.filter(event => event.detail.toLowerCase().includes('tree') || event.detail.toLowerCase().includes('log')).length
     const recentLogPathDeadEnds = this.actionFailureEvents.filter(event => isLogSearchNavigationDeadEnd(event.detail)).length
+    const recentFoodDeadEnds = this.actionFailureEvents.filter(event => isFoodSearchFailure(event.detail)).length
+    const recentFarmFailures = this.actionFailureEvents.filter(event => isFarmSetupFailure(event.detail)).length
+    const recentFoodTemplateFailures = this.templateExecutions.filter(execution =>
+      execution.patternId === 'resource.collect_food_local_scan' && execution.outcome === 'failure',
+    ).length
+    const foodMissionActive = input.mission.nextStepId === 'collect_food' || input.mission.nextStepId === 'secure_food_buffer'
 
     if (input.safety.deathLoopSuspected || telemetry.recent.deaths >= 2) {
       failures.push({
@@ -508,6 +546,50 @@ export class AutonomyOptimizer {
         occurrences: Math.max(1, telemetry.recent.giveUps + telemetry.recent.recoveryTicks),
         confidence: 0.78,
         evidence: `foodItems=${input.mission.inventory.foodItems}; nextStep=${input.mission.nextStepId}`,
+      })
+    }
+
+    if (foodMissionActive && (
+      recentFoodDeadEnds > 0
+      || recentFoodTemplateFailures > 0
+      || lastFailure.includes('no mature crops')
+      || lastFailure.includes('no huntable animals')
+      || lastFailure.includes('no nearby food')
+    )) {
+      failures.push({
+        id: 'food_search_dead_end',
+        priority: input.mission.foodPressureLevel === 'high' ? 'high' : 'medium',
+        occurrences: Math.max(1, recentFoodDeadEnds, recentFoodTemplateFailures),
+        confidence: recentFoodDeadEnds > 0 ? 0.82 : 0.72,
+        evidence: input.mission.lastFailureReason ?? 'Repeated local food scans without a stable result.',
+      })
+    }
+
+    const huntPressureUnsafe = input.mission.foodStrategyHint === 'hunt_local_animals'
+      && (input.safety.health <= 8 || input.safety.status !== 'safe')
+    if (huntPressureUnsafe && (input.safety.recentDamageAgeMs !== null || lastFailure.includes('huntanimals'))) {
+      failures.push({
+        id: 'unsafe_hunt_under_low_health',
+        priority: input.safety.health <= 5 ? 'critical' : 'high',
+        occurrences: Math.max(1, input.safety.recentDamageTaken ? 1 : 0),
+        confidence: 0.86,
+        evidence: `foodStrategy=${input.mission.foodStrategyHint}; health=${input.safety.health}; safety=${input.safety.status}`,
+      })
+    }
+
+    if (input.mission.foodStrategyHint === 'setup_local_wheat_farm' && (
+      recentFarmFailures > 0
+      || lastFailure.includes('setupwheatfarm')
+      || lastFailure.includes('wheat farm')
+      || lastFailure.includes('wheat_seeds')
+      || lastFailure.includes('hoe')
+    )) {
+      failures.push({
+        id: 'farm_setup_low_roi',
+        priority: input.mission.foodPressureLevel === 'high' ? 'high' : 'medium',
+        occurrences: Math.max(1, recentFarmFailures),
+        confidence: recentFarmFailures > 0 ? 0.8 : 0.68,
+        evidence: input.mission.lastFailureReason ?? 'Farm bootstrap consumed time without stabilizing food recovery.',
       })
     }
 
@@ -606,6 +688,42 @@ export class AutonomyOptimizer {
             'Prefer low-risk crop/passive-animal loops near spawn.',
           ],
         }
+      case 'food_search_dead_end':
+        return {
+          id: 'resource.food_search_recovery',
+          priority: failure.priority,
+          focusArea: 'resource',
+          rationale: 'The current local food loop is exhausting visible options without yielding a stable food gain.',
+          expectedImpact: 'Reduce repeated empty food sweeps and reacquire safe food more quickly.',
+          changes: [
+            'Prefer the highest-yield local food branch instead of repeating the same failed branch.',
+            'Escalate to farm bootstrap or reset search only after bounded harvest and hunt checks fail.',
+          ],
+        }
+      case 'unsafe_hunt_under_low_health':
+        return {
+          id: 'survival.disable_hunt_under_pressure',
+          priority: failure.priority,
+          focusArea: 'survival',
+          rationale: 'Animal hunting is being attempted while the bot is already too fragile to absorb more risk.',
+          expectedImpact: 'Reduce damage spirals caused by food recovery decisions under pressure.',
+          changes: [
+            'Gate huntAnimals behind a healthier safety window.',
+            'Bias food recovery toward crops, cooking, or skip while danger remains active.',
+          ],
+        }
+      case 'farm_setup_low_roi':
+        return {
+          id: 'resource.defer_farm_until_stable',
+          priority: failure.priority,
+          focusArea: 'resource',
+          rationale: 'Farm setup is being attempted in the wrong conditions and is not producing near-term food stability.',
+          expectedImpact: 'Reduce wasted ticks on farm bootstrap during urgent food recovery windows.',
+          changes: [
+            'Only allow setupWheatFarm when food pressure is low enough for infrastructure investment.',
+            'Require seeds, hoe, and a calmer recovery window before retrying farm bootstrap.',
+          ],
+        }
       case 'resource_scan_dead_end':
         return {
           id: 'navigation.bounded_local_search',
@@ -665,13 +783,16 @@ export class AutonomyOptimizer {
   ): OptimizationTask {
     const toolMap: Record<OptimizerFocusArea, string[]> = {
       survival: ['stop', 'consume', 'skip', 'goToBed'],
-      resource: ['collectBlocks', 'attack', 'consume', 'skip'],
+      resource: ['collectBlocks', 'attack', 'consume', 'harvestCrops', 'huntAnimals', 'setupWheatFarm', 'smeltItem', 'skip'],
       navigation: ['goToCoordinate', 'stop', 'skip'],
       planner: ['skip', 'chat'],
     }
     const patternMap: Partial<Record<OptimizerFailureId, string[]>> = {
       death_loop: ['resource.collect_food_local_scan'],
       critical_damage_pressure: ['resource.collect_food_local_scan'],
+      food_search_dead_end: ['resource.collect_food_local_scan'],
+      unsafe_hunt_under_low_health: ['resource.collect_food_local_scan'],
+      farm_setup_low_roi: ['resource.collect_food_local_scan'],
       resource_scan_dead_end: ['resource.log_search_backoff', 'resource.collect_logs_local_scan'],
       food_insecurity: ['resource.collect_food_local_scan'],
     }

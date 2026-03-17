@@ -9,6 +9,8 @@ import { AutonomyController } from './autonomy/controller'
 import { AUTONOMY_TICK_SOURCE_ID } from './autonomy/types'
 import { createAgentContainer } from './container'
 
+const AUTONOMY_START_DELAY_MS = 5_000
+
 function formatAutonomyStatus(status: ReturnType<AutonomyController['getStatus']>): string {
   const switchText = status.enabled ? 'on' : 'off'
   const nextTickText = typeof status.nextTickInMs === 'number' ? `${status.nextTickInMs}ms` : 'n/a'
@@ -105,6 +107,7 @@ export function CognitiveEngine(options: CognitiveEngineOptions): MineflayerPlug
           tickMs: config.auto.tickMs,
           cooldownMs: config.auto.cooldownMs,
           maxActionsPerCycle: config.auto.maxActionsPerCycle,
+          startDelayMs: AUTONOMY_START_DELAY_MS,
           onTick: async (payload) => {
             await brain.injectDebugEvent({
               type: 'system_alert',

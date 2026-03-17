@@ -8,8 +8,12 @@ import { collectBlock } from '../../skills/actions/collect-block'
 import { gatherCoal } from '../../skills/actions/gather-coal'
 import { gatherRawIron } from '../../skills/actions/gather-raw-iron'
 import { gatherWood } from '../../skills/actions/gather-wood'
+import { harvestCrops } from '../../skills/actions/harvest-crops'
+import { huntAnimals } from '../../skills/actions/hunt-animals'
 import { discard, equip, putInChest, takeFromChest } from '../../skills/actions/inventory'
 import { selectSurfaceEscapeCandidates } from '../../skills/actions/surface-escape-selector'
+import { setupWheatFarm } from '../../skills/actions/setup-wheat-farm'
+import { ORE_OPTIMAL_Y, stripMine } from '../../skills/actions/strip-mine'
 import { selectTreeBaseCandidates } from '../../skills/actions/tree-base-selector'
 import { activateNearestBlock, breakBlockAt, placeBlock } from '../../skills/actions/world-interactions'
 import { getNearestFreeSpace } from '../../skills/world'
@@ -508,6 +512,88 @@ export const actionsList: Action[] = [
         })
       }
       return `Gathered raw iron x${result.collected} (requested ${num})`
+    },
+  },
+  {
+    name: 'huntAnimals',
+    description: 'Batch-hunt nearby passive animals (cow, pig, sheep, chicken, rabbit) to collect food drops. Much more efficient than attacking one at a time.',
+    execution: 'async',
+    schema: z.object({
+      num: z.number().int().describe('The target number of food items to collect.').min(1),
+      max_distance: z.number().int().describe('The maximum search radius for animals.').min(8).default(32),
+    }),
+    perform: mineflayer => async (num: number, max_distance: number) => {
+      const result = await huntAnimals(mineflayer, num, max_distance)
+      if (!result.ok) {
+        throw new ActionError('RESOURCE_MISSING', 'Could not hunt any animals nearby', {
+          requested: num,
+          maxDistance: max_distance,
+        })
+      }
+      return `Hunted ${result.animalsKilled} animals, collected ${result.collected} food (requested ${num})`
+    },
+  },
+  {
+    name: 'harvestCrops',
+    description: 'Harvest mature crops (wheat, carrots, potatoes, beetroots) nearby and automatically replant with available seeds.',
+    execution: 'async',
+    schema: z.object({
+      max_distance: z.number().int().describe('The maximum search radius for mature crops.').min(8).default(32),
+    }),
+    perform: mineflayer => async (max_distance: number) => {
+      const result = await harvestCrops(mineflayer, max_distance)
+      if (!result.ok) {
+        throw new ActionError('RESOURCE_MISSING', 'No mature crops found nearby to harvest', {
+          maxDistance: max_distance,
+        })
+      }
+      return `Harvested ${result.collected} crops, replanted ${result.replanted}`
+    },
+  },
+  {
+    name: 'setupWheatFarm',
+    description: 'Build a 5x5 wheat farm at the given coordinates. Requires a hoe and wheat seeds in inventory. Optionally places water at center if a water bucket is available.',
+    execution: 'async',
+    schema: z.object({
+      x: z.number().describe('The center x coordinate for the farm.'),
+      y: z.number().describe('The ground y coordinate for the farm.'),
+      z: z.number().describe('The center z coordinate for the farm.'),
+    }),
+    perform: mineflayer => async (x: number, y: number, _z: number) => {
+      const result = await setupWheatFarm(mineflayer, x, y, _z)
+      if (!result.ok) {
+        throw new ActionError('RESOURCE_MISSING', 'Could not set up wheat farm (need hoe + wheat_seeds)', {
+          position: { x, y, z: _z },
+        })
+      }
+      return `Set up wheat farm: ${result.tilesPlanted} tiles planted, water: ${result.waterPlaced}`
+    },
+  },
+  {
+    name: 'stripMine',
+    description: 'Dig a 1x2 tunnel at a target Y level to expose and mine ore veins. Use when no visible ore is nearby.',
+    execution: 'async',
+    schema: z.object({
+      target_ore: z.enum(['coal', 'iron', 'gold', 'diamond', 'copper']).describe('The type of ore to mine for.'),
+      target_y: z.number().int().optional().describe('Optional Y level to mine at. Defaults to the optimal Y for the target ore.'),
+      max_tunnel_length: z.number().int().min(8).max(64).default(32).describe('Maximum tunnel length in blocks.'),
+      direction: z.enum(['north', 'south', 'east', 'west']).optional().describe('Optional tunnel direction.'),
+    }),
+    perform: mineflayer => async (target_ore: string, target_y?: number, max_tunnel_length: number = 32, direction?: 'north' | 'south' | 'east' | 'west') => {
+      const config = ORE_OPTIMAL_Y[target_ore]
+      if (!config) {
+        throw new ActionError('RESOURCE_MISSING', `Unknown ore type: ${target_ore}`)
+      }
+      const result = await stripMine(mineflayer, {
+        targetOreNames: config.names,
+        targetY: target_y ?? config.best,
+        maxTunnelLength: max_tunnel_length,
+        direction,
+      })
+      if (!result.ok) {
+        throw new ActionError('RESOURCE_MISSING', `Strip mining found no ${target_ore}`)
+      }
+      return `Strip mined ${result.tunnelLength} blocks, found ${result.oresFound} veins, collected ${result.collected} ${target_ore}`
     },
   },
   {

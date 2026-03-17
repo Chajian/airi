@@ -56,4 +56,24 @@ describe('AutonomyController', () => {
     expect(onTick).toHaveBeenCalledTimes(1)
     controller.stop()
   })
+
+  it('delays the initial autonomy tick when startDelayMs is configured', async () => {
+    const onTick = vi.fn(async () => undefined)
+    const controller = new AutonomyController({
+      mode: 'safe',
+      tickMs: 60000,
+      cooldownMs: 10000,
+      maxActionsPerCycle: 2,
+      startDelayMs: 5000,
+      onTick,
+    })
+
+    controller.start()
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(onTick).toHaveBeenCalledTimes(0)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(onTick).toHaveBeenCalledTimes(1)
+    controller.stop()
+  })
 })

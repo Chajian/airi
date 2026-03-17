@@ -193,6 +193,9 @@ src/
 - `pnpm dev` - Start the bot in development mode
 - `pnpm monitor:runtime -- --duration-minutes 60 --interval-seconds 60` - Run the Node-based runtime monitor in dry-run restart mode
 - `pnpm monitor:runtime -- --duration-minutes 240 --interval-seconds 60 --report-path .runlogs/nightly-monitor.jsonl --summary-path .runlogs/nightly-monitor.summary.json --full-snapshot` - Long-run monitor with explicit report/summary paths and full snapshot retention
+- `pnpm monitor:overnight` - Launch a detached overnight runtime monitor that runs until the next local 10:00 and writes a manifest plus morning-ready report/summary artifacts
+- `pnpm monitor:overnight -- --status` - Show the current overnight launcher status and artifact paths
+- `pnpm monitor:overnight -- --stop` - Stop the active overnight launcher and remove its manifest
 - `pnpm lint` - Run ESLint
 - `pnpm typecheck` - Run TypeScript type checking
 - `pnpm test` - Run tests

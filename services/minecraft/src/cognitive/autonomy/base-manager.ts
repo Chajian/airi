@@ -83,9 +83,9 @@ export class BaseManager {
     const furnacePos = findNearbyBlockPos(runtimeBot, name => name === 'furnace' || name === 'blast_furnace' || name === 'smoker', 24) ?? this.state.furnacePos
 
     const anchor = bedPos
+      ?? chestPos
+      ?? furnacePos
       ?? this.state.anchor
-      ?? (safety.status === 'safe' ? selfPos : null)
-      ?? this.state.lastSafePos
     const lastSafePos = safety.status === 'safe' && selfPos ? selfPos : this.state.lastSafePos
     const distanceToBase = anchor && selfPos ? Math.round(distance(anchor, selfPos) * 10) / 10 : null
     const hasBed = bedPos !== null

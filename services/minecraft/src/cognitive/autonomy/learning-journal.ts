@@ -1,6 +1,8 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
+import type { FoodRiskLevel, FoodStrategy } from './food-policy'
+
 type JournalEntry =
   | {
     type: 'diagnosis'
@@ -48,6 +50,42 @@ type JournalEntry =
     detail: string
     missionStep: string
     rewardTotal: number
+  }
+  | {
+    type: 'food_strategy_selected'
+    at: number
+    turnId: number
+    missionStep: string
+    strategy: FoodStrategy
+    risk: FoodRiskLevel
+    reason: string
+    health: number
+    food: number
+    nearbyHostiles: number
+    candidates: Array<{
+      strategy: FoodStrategy
+      score: number
+      risk: FoodRiskLevel
+    }>
+  }
+  | {
+    type: 'food_strategy_result'
+    at: number
+    turnId: number
+    missionStep: string
+    strategy: FoodStrategy
+    ok: boolean
+    durationMs: number
+    error: null | string
+    directFoodDelta: number
+    cookedFoodDelta: number
+    rawFoodDelta: number
+    seedDelta: number
+    tilesPlanted: number
+    animalsKilled: number
+    cropsHarvested: number
+    damageTaken: number
+    rewardDelta: number
   }
 
 function getDefaultJournalFilePath(): string {
